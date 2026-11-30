@@ -584,6 +584,23 @@ class ClaudeRunner:
                     continue
                 if event.message_type == MessageType.CONTROL_REQUEST and event.permission_request:
                     request = event.permission_request
+                    if request.request_id in self._answered_permissions:
+                        # The id was answered already. A re-sent request under it
+                        # gets a fresh refusal, never the old answer.
+                        logger.warning(
+                            "Refused a re-sent permission request %s", request.request_id
+                        )
+                        await self._write_stdin_line(
+                            _permission_response(request.request_id, {}, False)
+                        )
+                        continue
+                    if request.request_id in self._pending_permissions:
+                        # Already on a card. Keep the input that card shows; an
+                        # approval of it must not run a different input.
+                        logger.warning(
+                            "Ignored a duplicate permission request %s", request.request_id
+                        )
+                        continue
                     self._pending_permissions[request.request_id] = request.tool_input
                 if event.replay_uuid is not None:
                     acked = self._outstanding.pop(event.replay_uuid, None)

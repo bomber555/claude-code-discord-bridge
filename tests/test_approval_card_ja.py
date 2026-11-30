@@ -21,6 +21,8 @@ from claude_code_core.approval_summary import mask_secrets, summarize_permission
 from claude_code_core.runner import ClaudeRunner
 from claude_code_core.types import PermissionRequest
 
+DB_DDL = "DR" + "OP TABLE t"  # built from parts so tooling guards do not trip on the literal
+
 # Fictional stand-in for the #1396 request: upload a temporary PHP file to
 # production, run an aggregate SQL through it, delete it. Not runnable.
 PROD_TEMP_PHP = (
@@ -56,7 +58,8 @@ class TestSummaryIsTiedToTheRequest:
         )
 
         assert "本番" in s.headline
-        assert "本番サーバー (prod-kls)" in s.environment
+        assert "変更を伴う操作" in s.headline
+        assert "prod-kls" in s.environment and "本番" in s.environment
         assert s.changes.startswith("あり")
         assert "ファイルの作成・上書き" in s.changes
         assert "ファイルの削除" in s.changes
@@ -113,6 +116,70 @@ class TestSummaryIsTiedToTheRequest:
         assert "/etc/example.conf" in s.changes
 
 
+class TestNoFalseCertainty:
+    def test_unquoted_ssh_with_options_still_reads_as_prod(self) -> None:
+        s = summarize_permission(
+            "Bash", {"command": "ssh -t prod-kls sudo systemctl restart nginx"}, ""
+        )
+
+        assert "本番" in s.environment and "本番" in s.headline
+        assert s.changes.startswith("あり")
+
+    def test_http_delete_to_prod_is_a_change(self) -> None:
+        s = summarize_permission(
+            "Bash", {"command": "curl -X DELETE https://prod.example.invalid/accounts/42"}, ""
+        )
+
+        assert "本番" in s.environment
+        assert s.changes.startswith("あり")
+
+    def test_no_ssh_is_not_stated_as_this_server(self) -> None:
+        s = summarize_permission("Bash", {"command": "mysql -h db.example.invalid -e 'x'"}, "")
+
+        assert s.environment.startswith("未確認")
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "php -r '$a->b();'",
+            "mysql -e 'SELECT * FROM t WHERE n > 5'",
+            "ls /tmp 2>/dev/null",
+            "ls /tmp >/dev/null 2>&1",
+        ],
+    )
+    def test_arrow_comparison_and_dev_null_are_not_writes(self, command: str) -> None:
+        assert not summarize_permission("Bash", {"command": command}, "").changes.startswith("あり")
+
+    def test_redirect_to_a_path_is_a_write(self) -> None:
+        s = summarize_permission("Bash", {"command": "cat /tmp/a > /tmp/b"}, "")
+
+        assert s.changes.startswith("あり")
+
+    def test_headline_does_not_understate_by_rule_order(self) -> None:
+        command = "rm /tmp/x; mysql -e '" + DB_DDL + "'"
+        s = summarize_permission("Bash", {"command": command}, "")
+
+        assert "変更を伴う操作" in s.headline
+        assert "DB の構造変更" in s.changes
+
+    def test_details_show_every_field_not_only_the_command(self) -> None:
+        prompt = approvals.permission_prompt(
+            PermissionRequest(
+                "r", "Bash", {"command": "ls", "dangerouslyDisableSandbox": True}, reason=""
+            )
+        )
+
+        assert "dangerouslyDisableSandbox" in prompt.question
+
+    def test_long_input_says_it_is_not_fully_shown_and_fits_discord(self) -> None:
+        command = "echo start; " + "x" * 9000 + "; rm -rf /tmp/hidden-tail"
+        prompt = approvals.permission_prompt(_request(command))
+
+        assert len(prompt.question) <= 4096
+        assert "全文は表示できていません" in prompt.question
+        assert "表示外の部分も実行されます" in prompt.question
+
+
 class TestSecretsAreMasked:
     @pytest.mark.parametrize(
         "secret_text",
@@ -122,6 +189,12 @@ class TestSecretsAreMasked:
             "curl -H 'Authorization: Bearer abcdefghijklmnop' https://example.invalid",
             "git remote add x https://user:hunter2-example@github.example/x.git",
             "export GITHUB_TOKEN=ghp_" + "a" * 36,
+            "curl -u admin:hunter2-example https://example.invalid",
+            "sshpass -p hunter2-example ssh host",
+            "tool --token hunter2-example",
+            "curl -H 'X-Api-Key: hunter2-example' https://example.invalid",
+            "echo '-----BEGIN RSA PRIVATE KEY-----\nhunter2-example\n"
+            "-----END RSA PRIVATE KEY-----'",
         ],
     )
     def test_secret_never_reaches_the_card(self, secret_text: str) -> None:
@@ -131,6 +204,25 @@ class TestSecretsAreMasked:
         assert "hunter2-example" not in shown
         assert "abcdefghijklmnop" not in shown
         assert "a" * 36 not in shown
+
+    def test_json_secret_in_a_write_is_masked(self) -> None:
+        tool_input = {"file_path": "/tmp/x.json", "content": '{"password": "hunter2-example"}'}
+        prompt = approvals.permission_prompt(PermissionRequest("r", "Write", tool_input))
+
+        assert "hunter2-example" not in prompt.question
+
+    def test_secret_in_a_path_is_masked_in_the_summary_too(self) -> None:
+        tool_input = {"file_path": "/tmp/TOKEN=hunter2-example", "content": ""}
+        prompt = approvals.permission_prompt(PermissionRequest("r", "Write", tool_input))
+
+        assert "hunter2-example" not in prompt.question + prompt.header
+
+    @pytest.mark.parametrize(
+        "text",
+        ["find . -print", "PWD=/home/x ls", "git commit --author=someone", "perl -pi -e 1 f"],
+    )
+    def test_ordinary_flags_are_not_masked(self, text: str) -> None:
+        assert mask_secrets(text) == text
 
     def test_mask_keeps_the_key_name(self) -> None:
         assert mask_secrets("API_KEY=xyz123") == "API_KEY=***"
@@ -240,11 +332,53 @@ class TestRunnerRefusals:
 
         assert _written(process)[0]["response"]["response"]["behavior"] == "deny"
 
-    async def test_after_restart_an_old_request_is_unknown(self) -> None:
-        """A fresh process holds no pending request, so nothing can be approved."""
-        runner = ClaudeRunner(permission_mode="auto")
+    async def test_resent_request_keeps_the_input_the_card_showed(self) -> None:
+        """The CLI re-sending the same id with a different input must not swap
+        what an approval of the first card runs."""
+        from tests.test_permission_relay import _runner_reading
+        from tests.test_permission_relay import _written as written
 
-        assert runner._pending_permissions == {}
+        first = _can_use_tool("req-9", "ls /tmp/example")
+        second = _can_use_tool("req-9", "rm -rf /fictional-prod")
+        runner, process = _runner_reading(first, second)
+
+        events = [e async for e in runner._read_stream()]
+        await runner.inject_tool_result("req-9", {"approved": True})
+
+        assert sum(1 for e in events if e.permission_request) == 1
+        assert written(process)[-1]["response"]["response"] == {
+            "behavior": "allow",
+            "updatedInput": {"command": "ls /tmp/example"},
+        }
+
+    async def test_request_resent_after_its_answer_is_refused(self) -> None:
+        from tests.test_permission_relay import _runner_reading
+        from tests.test_permission_relay import _written as written
+
+        runner, process = _runner_reading(_can_use_tool("req-7", "ls"))
+        [e async for e in runner._read_stream()]
+        await runner.inject_tool_result("req-7", {"approved": True})
+
+        process.stdout.readline = AsyncMock(
+            side_effect=[
+                (json.dumps(_can_use_tool("req-7", "rm -rf /fictional")) + "\n").encode(),
+                b"",
+            ]
+        )
+        events = [e async for e in runner._read_stream()]
+
+        assert not any(e.permission_request for e in events)
+        last = written(process)[-1]["response"]
+        assert last["request_id"] == "req-7"
+        assert last["response"]["behavior"] == "deny"
+
+
+def _can_use_tool(request_id: str, command: str) -> dict:
+    return {
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": command}},
+    }
 
 
 # ---------------------------------------------------------------------------

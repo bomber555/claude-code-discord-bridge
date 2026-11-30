@@ -83,11 +83,12 @@ class ChoiceView(discord.ui.View):
         try:
             return await asyncio.wait_for(asyncio.shield(self._future), timeout)
         except (TimeoutError, asyncio.CancelledError):
+            # Fail closed: once the clock has run out, the default wins even if
+            # a press landed in the same instant.
             default = self._prompt.default_on_timeout
-            if not self._future.done():
-                self.timed_out = True
+            self.timed_out = True
             self._resolve((default,) if default is not None else None)
-            return self._future.result()
+            return (default,) if default is not None else None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         allowed = self._prompt.allowed_user_ids

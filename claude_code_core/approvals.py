@@ -30,7 +30,7 @@ import logging
 import os
 from typing import Any, Literal
 
-from .approval_summary import summarize_permission
+from .approval_summary import render_card, summarize_permission
 from .frontend import Choice, ChoicePrompt, FormField, FormPrompt, Mention
 from .types import ElicitationRequest, PermissionRequest
 
@@ -172,9 +172,10 @@ def _permission_prompt_ja(request: PermissionRequest, *, notify: Mention | None)
     denies, and the answer is bound to this request id only.
     """
     summary = summarize_permission(request.tool_name, request.tool_input, request.reason)
+    header, body = render_card(summary)
     return ChoicePrompt(
-        question=summary.render(),
-        header=f"\U0001f510 承認のお願い: {summary.headline}",
+        question=body,
+        header=header,
         choices=(
             Choice(value=ALLOW, label="✅ この操作を1回許可", style="positive"),
             Choice(value=DENY, label="❌ 実行しない", style="destructive"),
@@ -185,7 +186,10 @@ def _permission_prompt_ja(request: PermissionRequest, *, notify: Mention | None)
         notify=notify,
         allowed_user_ids=permission_approvers(),
         outcome_text={
-            ALLOW: "✅ 許可済み (この 1 回) → 実行に回しました。結果はこのスレッドの続きに出ます",
+            ALLOW: (
+                "✅ 許可を受け付けました (この 1 回)。"
+                "実行の結果はこのスレッドの続きで確かめてください"
+            ),
             DENY: "❌ 実行しない (拒否) — 実行していません",
             EXPLAIN: "❓ 説明を求めました — 実行していません。必要なら新しいカードで再申請されます",
         },
