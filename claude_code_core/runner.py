@@ -37,12 +37,17 @@ __all__ = ["ClaudeRunner", "ImageData"]
 logger = logging.getLogger(__name__)
 
 
-def _permission_response(request_id: str, tool_input: dict, approved: bool) -> dict:
+def _permission_response(
+    request_id: str, tool_input: dict, approved: bool, message: str | None = None
+) -> dict:
     """The answer to a can_use_tool request, in the CLI's control protocol."""
     decision = (
         {"behavior": "allow", "updatedInput": tool_input}
         if approved
-        else {"behavior": "deny", "message": "Denied in Discord, or nobody answered in time."}
+        else {
+            "behavior": "deny",
+            "message": message or "Denied in Discord, or nobody answered in time.",
+        }
     )
     return {
         "type": "control_response",
@@ -313,7 +318,9 @@ class ClaudeRunner:
             return
         if request_id in self._pending_permissions:
             tool_input = self._pending_permissions.pop(request_id)
-            payload = _permission_response(request_id, tool_input, bool(data.get("approved")))
+            payload = _permission_response(
+                request_id, tool_input, bool(data.get("approved")), data.get("message")
+            )
         else:
             payload = {"request_id": request_id, **data}
         await self._write_stdin_line(payload)
