@@ -30,6 +30,7 @@ import logging
 import os
 from typing import Any, Literal
 
+from .approval_summary import summarize_permission
 from .frontend import Choice, ChoicePrompt, FormField, FormPrompt, Mention
 from .types import ElicitationRequest, PermissionRequest
 
@@ -43,6 +44,7 @@ __all__ = [
     "CANCEL",
     "DENY",
     "DONE",
+    "EXPLAIN",
     "ELICITATION_TIMEOUT_SECONDS",
     "PERMISSION_TIMEOUT_SECONDS",
     "PLAN_TIMEOUT_SECONDS",
@@ -65,6 +67,17 @@ DENY = "deny"
 APPROVE = "approve"
 CANCEL = "cancel"
 DONE = "done"
+#: "Explain first": refuses this run and asks the working AI to explain. It is
+#: a denial to the CLI, so pressing it can never execute anything.
+EXPLAIN = "explain"
+
+#: Message the CLI receives when the approver asks for an explanation.
+EXPLAIN_MESSAGE = (
+    "The approver pressed 'explain first'. This tool call was NOT executed. "
+    "Explain in Japanese, in plain words: what it is for, what it changes, what it "
+    "sends out, its likely load, and the alternative if it is refused. If it is still "
+    "needed, request it again; that shows a new approval card."
+)
 
 PERMISSION_TIMEOUT_SECONDS = 120.0
 PLAN_TIMEOUT_SECONDS = 300.0
@@ -126,8 +139,15 @@ def permission_approvers() -> frozenset[str] | None:
     return frozenset(ids)
 
 
+def permission_card_mode() -> str:
+    """``CCDB_PERMISSION_CARD=ja`` selects the plain-language Japanese card."""
+    return os.getenv("CCDB_PERMISSION_CARD", "").strip().lower()
+
+
 def permission_prompt(request: PermissionRequest, *, notify: Mention | None = None) -> ChoicePrompt:
     """Ask whether a tool may run. Unanswered means denied."""
+    if permission_card_mode() == "ja":
+        return _permission_prompt_ja(request, notify=notify)
     question = f"Tool: {request.tool_name}\n\nInput:\n{_format_tool_input(request.tool_input)}"
     if request.reason:
         question = f"{request.reason}\n\n{question}"
@@ -145,8 +165,42 @@ def permission_prompt(request: PermissionRequest, *, notify: Mention | None = No
     )
 
 
+def _permission_prompt_ja(request: PermissionRequest, *, notify: Mention | None) -> ChoicePrompt:
+    """The plain-language card: summary first, raw input in a details block.
+
+    Same gate as the English card: same approvers, same timeout, timeout
+    denies, and the answer is bound to this request id only.
+    """
+    summary = summarize_permission(request.tool_name, request.tool_input, request.reason)
+    return ChoicePrompt(
+        question=summary.render(),
+        header=f"\U0001f510 承認のお願い: {summary.headline}",
+        choices=(
+            Choice(value=ALLOW, label="✅ この操作を1回許可", style="positive"),
+            Choice(value=DENY, label="❌ 実行しない", style="destructive"),
+            Choice(value=EXPLAIN, label="❓ 説明を求める (実行しない)"),
+        ),
+        timeout_seconds=permission_timeout_seconds(),
+        default_on_timeout=DENY,
+        notify=notify,
+        allowed_user_ids=permission_approvers(),
+        outcome_text={
+            ALLOW: "✅ 許可済み (この 1 回) → 実行に回しました。結果はこのスレッドの続きに出ます",
+            DENY: "❌ 実行しない (拒否) — 実行していません",
+            EXPLAIN: "❓ 説明を求めました — 実行していません。必要なら新しいカードで再申請されます",
+        },
+        timeout_text="⌛ 期限切れ — 実行していません (拒否扱い)",
+    )
+
+
 def permission_result(answer: tuple[str, ...] | None) -> dict[str, Any]:
-    """Read a permission answer. Anything but an explicit allow denies."""
+    """Read a permission answer. Anything but an explicit allow denies.
+
+    ``explain`` is a denial that also tells the CLI why, so the working AI
+    explains instead of retrying blindly.
+    """
+    if answer is not None and EXPLAIN in answer:
+        return {"approved": False, "message": EXPLAIN_MESSAGE}
     return {"approved": answer is not None and ALLOW in answer}
 
 

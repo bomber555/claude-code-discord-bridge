@@ -406,6 +406,11 @@ class ChoicePrompt:
     #: External user IDs who may answer. ``None`` lets anyone who can see it
     #: answer; an empty set lets nobody.
     allowed_user_ids: frozenset[str] | None = None
+    #: Status a surface shows on the prompt once it is answered, keyed by the
+    #: chosen value. Empty means the surface only greys the controls out.
+    outcome_text: dict[str, str] = field(default_factory=dict)
+    #: Status shown when the prompt expires unanswered.
+    timeout_text: str | None = None
 
     def __post_init__(self) -> None:
         if not self.question:

@@ -67,6 +67,8 @@ class ChoiceView(discord.ui.View):
         self._future: asyncio.Future[tuple[str, ...] | None] = (
             asyncio.get_running_loop().create_future()
         )
+        #: True when the answer came from the clock, not from a person.
+        self.timed_out = False
 
         choices = prompt.choices
         if choices and (prompt.multi_select or len(choices) > MAX_BUTTONS):
@@ -82,8 +84,10 @@ class ChoiceView(discord.ui.View):
             return await asyncio.wait_for(asyncio.shield(self._future), timeout)
         except (TimeoutError, asyncio.CancelledError):
             default = self._prompt.default_on_timeout
+            if not self._future.done():
+                self.timed_out = True
             self._resolve((default,) if default is not None else None)
-            return (default,) if default is not None else None
+            return self._future.result()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         allowed = self._prompt.allowed_user_ids
@@ -127,7 +131,17 @@ class ChoiceView(discord.ui.View):
 
     async def on_timeout(self) -> None:
         default = self._prompt.default_on_timeout
+        if not self._future.done():
+            self.timed_out = True
         self._resolve((default,) if default is not None else None)
+
+    def outcome_text(self, answer: tuple[str, ...] | None) -> str | None:
+        """The status line the prompt asked to show for this ending, if any."""
+        if self.timed_out:
+            return self._prompt.timeout_text
+        if not answer:
+            return None
+        return self._prompt.outcome_text.get(answer[0])
 
 
 _ACTION_STYLES = {"positive": STYLE_SUCCESS, "destructive": STYLE_DANGER}

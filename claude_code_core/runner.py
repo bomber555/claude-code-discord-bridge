@@ -37,12 +37,21 @@ __all__ = ["ClaudeRunner", "ImageData"]
 logger = logging.getLogger(__name__)
 
 
-def _permission_response(request_id: str, tool_input: dict, approved: bool) -> dict:
-    """The answer to a can_use_tool request, in the CLI's control protocol."""
+_DEFAULT_DENY_MESSAGE = "Denied in Discord, or nobody answered in time."
+
+
+def _permission_response(
+    request_id: str, tool_input: dict, approved: bool, message: str | None = None
+) -> dict:
+    """The answer to a can_use_tool request, in the CLI's control protocol.
+
+    An approval echoes the input recorded when the request arrived — the one
+    the card showed — never anything supplied with the answer.
+    """
     decision = (
         {"behavior": "allow", "updatedInput": tool_input}
         if approved
-        else {"behavior": "deny", "message": "Denied in Discord, or nobody answered in time."}
+        else {"behavior": "deny", "message": message or _DEFAULT_DENY_MESSAGE}
     )
     return {
         "type": "control_response",
@@ -165,6 +174,9 @@ class ClaudeRunner:
         self._outstanding: dict[str, InjectedMessage] = {}
         # Tool input of each can_use_tool request not answered yet.
         self._pending_permissions: dict[str, dict] = {}
+        #: Permission requests already answered in this process; a late or
+        #: repeated answer to one of them is dropped, not forwarded.
+        self._answered_permissions: set[str] = set()
 
     async def run(
         self,
@@ -313,7 +325,20 @@ class ClaudeRunner:
             return
         if request_id in self._pending_permissions:
             tool_input = self._pending_permissions.pop(request_id)
-            payload = _permission_response(request_id, tool_input, bool(data.get("approved")))
+            self._answered_permissions.add(request_id)
+            message = data.get("message")
+            payload = _permission_response(
+                request_id,
+                tool_input,
+                data.get("approved") is True,
+                message if isinstance(message, str) else None,
+            )
+        elif request_id in self._answered_permissions:
+            # A second answer to a permission request that was already answered
+            # (a double press, or an answer racing the timeout). Never forward
+            # it — an old approval must not be reused for anything.
+            logger.warning("Dropped a second answer to permission request %s", request_id)
+            return
         else:
             payload = {"request_id": request_id, **data}
         await self._write_stdin_line(payload)

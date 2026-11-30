@@ -392,9 +392,11 @@ class DiscordSurface:
             return (default,) if default is not None else None
         message_actions.register(self._thread.id, message.id, view.console_actions(message))
         try:
-            return await view.wait_for_answer()
+            answer = await view.wait_for_answer()
         finally:
             message_actions.clear(message.id)
+        await _show_outcome(message, embed, view, view.outcome_text(answer))
+        return answer
 
     async def prompt_form(self, prompt: FormPrompt) -> dict[str, str] | None:
         """Discord modals can only open from an interaction, so the form is
@@ -519,3 +521,22 @@ def _prepare_stream_text(text: str) -> str:
 
 def _mention_text(mention: Mention | None) -> str | None:
     return f"<@{mention.external_user_id}>" if mention else None
+
+
+async def _show_outcome(
+    message: discord.Message, embed: discord.Embed, view: discord.ui.View, status: str | None
+) -> None:
+    """Grey the controls out and, when the prompt asked for it, say how it ended.
+
+    Done for expiry too, so a card that timed out no longer looks pressable.
+    """
+    if status is None:
+        return
+    for child in view.children:
+        if isinstance(child, discord.ui.Button | discord.ui.Select):
+            child.disabled = True
+    embed.add_field(name="状態", value=status[:1024], inline=False)
+    try:
+        await message.edit(embed=embed, view=view)
+    except discord.HTTPException:
+        logger.warning("Failed to show the prompt's outcome", exc_info=True)
