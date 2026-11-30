@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Unanswered approvals no longer hold the thread** — with `CCDB_PERMISSION_DEFER_SECONDS`, a
+  permission card that nobody answers in time is put on hold: the CLI is told to record what it
+  was waiting for and finish the turn, so the thread takes new work. The card stays open for the
+  full `CCDB_PERMISSION_TIMEOUT_SECONDS`; a later Allow resumes the thread, and the identical
+  rerun is approved once without a new card. Off by default.
+
 ### Fixed
 
 - **Ebi AI Console messages count toward attention metering** — starting an item, replying and

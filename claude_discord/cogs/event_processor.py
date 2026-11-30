@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING
 
 from claude_code_core.account_pool import DEFAULT_PROFILE, AccountBinding
 from claude_code_core.approvals import (
+    ALLOW,
+    _format_tool_input,
     elicitation_form_prompt,
     elicitation_form_result,
     elicitation_url_prompt,
@@ -41,8 +43,14 @@ from claude_code_core.frontend import (
     NoticeLevel,
     StatusKind,
 )
-from claude_code_core.types import ElicitationRequest, RateLimitInfo, ToolCategory
+from claude_code_core.types import (
+    ElicitationRequest,
+    PermissionRequest,
+    RateLimitInfo,
+    ToolCategory,
+)
 
+from .. import deferred_approvals
 from ..claude.types import AskQuestion, MessageType, SessionState, StreamEvent, ToolUseEvent
 from ..collision import extract_written_path
 from .run_config import RunConfig
@@ -1036,9 +1044,24 @@ class EventProcessor:
             )
             return
 
+        thread_key = self._config.surface.thread_key
+        if deferred_approvals.consume_grant(thread_key, request.tool_name, request.tool_input):
+            await self._config.runner.inject_tool_result(request.request_id, {"approved": True})
+            logger.info(
+                "Permission approved by an earlier late approval: %s (request_id=%s)",
+                request.tool_name,
+                request.request_id,
+            )
+            return
+
         prompt = permission_prompt(request, notify=self._approval_mention())
+        defer = deferred_approvals.defer_seconds()
+        if defer and (prompt.timeout_seconds is None or defer < prompt.timeout_seconds):
+            coro = self._ask_permission_deferrable(prompt, request, defer)
+        else:
+            coro = self._ask_choice(prompt, request.request_id, permission_result)
         self._ask_in_background(
-            self._ask_choice(prompt, request.request_id, permission_result),
+            coro,
             description=f"permission for {request.tool_name}",
             request_id=request.request_id,
             refusal=permission_result(None),
@@ -1085,6 +1108,75 @@ class EventProcessor:
     ) -> None:
         answer = await self._config.surface.prompt_choice(prompt)
         await self._config.runner.inject_tool_result(request_id, to_payload(answer))
+
+    async def _ask_permission_deferrable(
+        self, prompt: ChoicePrompt, request: PermissionRequest, defer: float
+    ) -> None:
+        """Ask, but stop blocking the CLI after *defer* seconds (deferred_approvals).
+
+        The card keeps waiting for its full timeout. A later Allow grants the
+        identical request once and resumes the thread so it can run it again.
+        """
+        answer_task = asyncio.ensure_future(self._config.surface.prompt_choice(prompt))
+        try:
+            answer = await asyncio.wait_for(asyncio.shield(answer_task), defer)
+        except TimeoutError:
+            pass
+        else:
+            await self._config.runner.inject_tool_result(
+                request.request_id,
+                permission_result(answer),
+            )
+            return
+
+        # From here on the CLI has its answer. Nothing below may raise into
+        # _ask_guarded, which would inject a second answer for the same request.
+        thread_key = self._config.surface.thread_key
+        tool_name = request.tool_name
+        tool_input = request.tool_input
+        await self._config.runner.inject_tool_result(
+            request.request_id,
+            {"approved": False, "message": deferred_approvals.DEFERRED_MESSAGE},
+        )
+        logger.info(
+            "Permission deferred after %.0fs: %s in thread %s (card stays open)",
+            defer,
+            tool_name,
+            thread_key,
+        )
+        with contextlib.suppress(Exception):
+            await self._config.surface.send_notice(
+                Notice(
+                    level=NoticeLevel.SUBTLE,
+                    body=(
+                        f"⏸ 承認待ちが {defer / 60:.0f} 分を超えたので、この操作を保留にして"
+                        "ターンを進めます。上のカードで許可すると、このスレッドが再開して"
+                        "同じ操作をやり直します。"
+                    ),
+                )
+            )
+        try:
+            answer = await answer_task
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Deferred permission card failed; leaving it denied", exc_info=True)
+            return
+        if not answer or ALLOW not in answer:
+            logger.info("Deferred permission closed without approval: %s", tool_name)
+            return
+        deferred_approvals.grant_once(thread_key, tool_name, tool_input)
+        text = deferred_approvals.build_resume_prompt(tool_name, _format_tool_input(tool_input))
+        try:
+            resumed = await deferred_approvals.resume_after_approval(thread_key, text)
+        except Exception:
+            logger.warning(
+                "Could not resume thread %s after late approval", thread_key, exc_info=True
+            )
+            resumed = False
+        logger.info(
+            "Late approval for %s in thread %s (resumed=%s)", tool_name, thread_key, resumed
+        )
 
     async def _ask_url_elicitation(self, request: ElicitationRequest) -> None:
         """Deliver the link, then ask whether the flow finished.

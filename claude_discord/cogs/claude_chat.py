@@ -27,7 +27,7 @@ from claude_code_core.account_pool import AccountTurn
 from claude_code_core.attention_repo import AttentionRecorder
 from claude_code_core.backend import SessionBackend
 
-from .. import live_runs
+from .. import deferred_approvals, live_runs
 from ..account_turns import (
     failover_notice,
     history_reader_at,
@@ -185,6 +185,7 @@ class ClaudeChatCog(commands.Cog):
         attention_recorder: AttentionRecorder | None = None,
     ) -> None:
         self.bot = bot
+        deferred_approvals.set_resume_handler(self._resume_after_late_approval)
         # Human-activity metering (docs/attention.md). Optional: when absent,
         # nothing is recorded and the chat path is unchanged.
         self._attention_recorder = attention_recorder
@@ -1298,6 +1299,16 @@ class ClaudeChatCog(commands.Cog):
             interrupt_existing=interrupt,
             interrupt_notice="-# ⚡ Interrupted by another session's message...",
         )
+
+    async def _resume_after_late_approval(self, thread_id: int, text: str) -> None:
+        """Resume a thread whose permission card was approved after it was put on hold."""
+        thread = self.bot.get_channel(thread_id)
+        if thread is None:
+            thread = await self.bot.fetch_channel(thread_id)
+        if not isinstance(thread, discord.Thread):
+            logger.warning("Late approval: %s is not a thread; not resuming", thread_id)
+            return
+        await self.deliver_relayed_message(thread, text, interrupt=False)
 
     async def cog_unload(self) -> None:
         """Mark all mid-run Claude sessions for auto-resume on the next bot startup.
