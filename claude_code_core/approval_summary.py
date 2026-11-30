@@ -182,6 +182,7 @@ class ApprovalSummary:
     environment: str
     operations: str
     changes: str
+    db_writes: str
     sends: str
     load: str
     scope: str
@@ -208,7 +209,8 @@ class ApprovalSummary:
             f"**対象**: {self.environment}",
             f"**実際に行う操作** (自動判定): {self.operations}",
             f"**変更**: {self.changes}",
-            f"**外部への送信**: {self.sends}",
+            f"**DB の書き込み**: {self.db_writes}",
+            f"**他のサーバー・外部への送信**: {self.sends}",
             f"**負荷**: {self.load}",
         ]
         if self.read_write_note:
@@ -266,6 +268,8 @@ def summarize_permission(
     operations = "、".join(labels) if labels else f"{tool_name} の実行 (中身は{_UNKNOWN})"
     changes = "あり — " + "、".join(writes) if writes else not_found
     sending = "あり — " + "、".join(sends) if sends else not_found
+    db = [w for w in writes if w.startswith("DB ")]
+    db_writes = "あり — " + "、".join(db) if db else not_found
     load = f"{_UNKNOWN} (DB の集計を含む)" if reads else _UNKNOWN
 
     read_write_note = ""
@@ -281,7 +285,7 @@ def summarize_permission(
     if writes:
         core = "変更を伴う操作"
     elif sends:
-        core = "外部への送信を伴う操作"
+        core = "他のサーバー・外部への送信を伴う操作"
     else:
         core = f"操作 (中身は{_UNKNOWN})"
     headline = f"{'本番を含むとみられる' if prod else ''}{core}を行ってよいですか？"
@@ -293,6 +297,7 @@ def summarize_permission(
         environment=environment,
         operations=operations,
         changes=changes,
+        db_writes=db_writes,
         sends=sending,
         load=load,
         scope=(

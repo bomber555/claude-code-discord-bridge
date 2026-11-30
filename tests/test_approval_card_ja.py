@@ -65,6 +65,7 @@ class TestSummaryIsTiedToTheRequest:
         assert "ファイルの削除" in s.changes
         assert "DB の読み取り・集計" in s.operations
         assert "未確認" in s.load
+        assert s.db_writes.startswith("未確認")  # SELECT only: DB write not found, not "none"
         # read + write in one request must be called out as "both are allowed"
         assert "両方を許可" in s.read_write_note
 
