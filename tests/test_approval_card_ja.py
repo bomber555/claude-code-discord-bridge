@@ -23,6 +23,7 @@ from claude_code_core.types import PermissionRequest
 
 # Built from parts so tooling guards do not trip on the literal.
 DB_SET = "UP" + "DATE"
+DB_DEL = "DELETE" + " FROM"
 
 # Fictional stand-in for the #1396 request: upload a temporary PHP file to
 # production, run an aggregate SQL through it, delete it. Not runnable.
@@ -62,6 +63,7 @@ class TestCardSaysWhatAndWhy:
         assert card.why == "テンプレートの件数を調べるため"
         assert card.steps == [
             "本番サーバーに一時ファイル `/tmp/count_tpl_example.php` を置く",
+            "本番サーバーで `/tmp/count_tpl_example.php` を実行して、"
             "本番 DB の `templates_example` を読む (集計 1 本)",
             "本番サーバーの一時ファイル `/tmp/count_tpl_example.php` を消す",
         ]
@@ -145,6 +147,118 @@ class TestCardSaysWhatAndWhy:
         assert "ほか 4 手順" in body
 
 
+class TestNeverLighterThanWhatRuns:
+    """Each case below was a card that read lighter than the command (W review #1567)."""
+
+    @staticmethod
+    def card(command: str):
+        return build_card("Bash", {"command": command})
+
+    def test_write_after_select_without_space(self) -> None:
+        c = self.card("mysql kls -e 'SELECT id FROM users;" + DB_DEL + " users'")
+        assert c.title == "DB の変更の許可をください"
+        assert any("全行" in s for s in c.steps)
+
+    def test_update_with_schema_and_alias(self) -> None:
+        c = self.card("mysql -e 'SELECT 1 FROM t; " + DB_SET + " kls.users u SET u.status=0'")
+        assert c.title == "DB の変更の許可をください"
+        assert "全行" in c.steps[-1]
+
+    def test_subquery_where_is_not_the_row_filter(self) -> None:
+        sql = DB_SET + " users SET status=(SELECT s FROM t WHERE t.id=1)"
+        c = self.card(f'mysql -e "{sql}"')
+        assert "全行" in c.steps[0]
+
+    def test_delete_with_limit(self) -> None:
+        c = self.card("mysql -e '" + DB_DEL + " users LIMIT 10'")
+        assert c.title == "DB の変更の許可をください"
+        assert "行を消す" in c.steps[0]
+
+    def test_unknown_sql_counts_as_a_change(self) -> None:
+        c = self.card("mysql -e 'CALL purge_all()'")
+        assert c.title == "DB の変更の許可をください"
+
+    def test_heredoc_to_rm_is_not_sql(self) -> None:
+        c = self.card("rm /tmp/a <<'SQL'\nSELECT id FROM users\nSQL")
+        assert "読み取り" not in c.title
+        assert c.steps == ["一時ファイル `/tmp/a` を消す"]
+
+    def test_sed_in_place_on_a_log_is_a_change(self) -> None:
+        c = self.card("sed -i 'd' /var/log/nginx/error.log")
+        assert c.title == "ファイルを変える許可をください"
+
+    def test_log_redirected_over_config_is_a_change(self) -> None:
+        c = self.card("tail /var/log/nginx/error.log > /etc/nginx/nginx.conf")
+        assert c.title == "ファイルを変える許可をください"
+
+    @pytest.mark.parametrize(
+        "flags",
+        ["--upload-file /tmp/c.csv", "--data-raw x", "-XDELETE", "--json '{}'", "-d a=1"],
+    )
+    def test_curl_sends_are_not_reads(self, flags: str) -> None:
+        c = self.card(f"curl {flags} https://api.invalid/import")
+        assert c.title == "外部への送信の許可をください"
+
+    def test_ssh_option_with_value(self) -> None:
+        c = self.card("ssh -S /tmp/socket prod-kls 'systemctl stop nginx'")
+        assert c.steps == ["本番サーバーのサービス `nginx` を止める"]
+
+    def test_remote_script_in_heredoc(self) -> None:
+        c = self.card("ssh prod-kls bash <<'EOF'\nrm -rf /var/www/data\nEOF")
+        assert c.title == "本番のファイルを変える許可をください"
+        assert c.steps == ["本番サーバーのファイル `/var/www/data` を消す"]
+
+    def test_bash_c_is_read_inside(self) -> None:
+        c = self.card("bash -c 'rm -rf /var/x'")
+        assert c.steps == ["ファイル `/var/x` を消す"]
+
+    def test_inline_code_is_named_as_such(self) -> None:
+        c = self.card('php -r \'mail("a@b", "s", "b");\'')
+        assert "書いたコードを実行する" in c.steps[0]
+
+    def test_unknown_prod_command_titles_as_a_command(self) -> None:
+        c = self.card("ssh prod-kls 'php artisan migrate --force'")
+        assert c.title == "本番のコマンドを実行する許可をください"
+
+    def test_read_plus_delete_titles_as_the_delete(self) -> None:
+        c = self.card("mysql -e 'SELECT 1 FROM t' && rm -rf /var/www/html/uploads")
+        assert c.title == "ファイルを変える許可をください"
+
+    def test_masked_header_does_not_swallow_the_next_command(self) -> None:
+        c = self.card(
+            "curl -H 'Authorization: Bearer abcdefghijkl' https://a.invalid && rm -rf /var/www/data"
+        )
+        assert "ファイル `/var/www/data` を消す" in c.steps
+
+    def test_same_file_name_on_another_host_is_not_trusted(self) -> None:
+        c = self.card(
+            "cat > /tmp/a.php <<'P'\n<?php $pdo->query('SELECT 1 FROM t');\nP\n"
+            "ssh prod-kls 'php /tmp/a.php'"
+        )
+        assert c.steps[-1] == "本番サーバーで `/tmp/a.php` を実行する"
+        assert c.title == "本番のコマンドを実行する許可をください"
+
+    def test_local_overwrite_before_upload_is_kept(self) -> None:
+        c = self.card("cp /tmp/a /etc/x; scp /etc/x prod-kls:/tmp/x")
+        assert "`/tmp/a` を `/etc/x` にコピーする" in c.steps
+
+    def test_statement_order_is_kept(self) -> None:
+        c = self.card("mysql -e '" + DB_SET + " t SET a=1 WHERE id=1; SELECT a FROM t'")
+        assert c.steps[0].startswith("DB の `t` の `a` 列を変える")
+        assert c.steps[1].startswith("DB の `t` を読む")
+
+    def test_piped_sql_is_read(self) -> None:
+        c = self.card('echo "' + DB_SET + ' users SET status=0" | ssh prod-kls mysql kls')
+        assert c.title == "本番 DB の変更の許可をください"
+
+    def test_huge_step_is_cut_and_later_steps_survive(self) -> None:
+        paths = " ".join(f"/var/www/f{i}" for i in range(400))
+        prompt = approvals.permission_prompt(_request(f"rm {paths} && systemctl restart nginx"))
+        assert len(prompt.question) <= 4096
+        assert "ほか 395 件" in prompt.question
+        assert "サービス `nginx` を再起動する" in prompt.question
+
+
 class TestScriptIsBehindAButton:
     def test_script_is_not_on_the_card_but_in_details(self) -> None:
         prompt = approvals.permission_prompt(_request("rm -rf /tmp/example-dir"))
@@ -161,9 +275,12 @@ class TestScriptIsBehindAButton:
         assert "dangerouslyDisableSandbox" in (prompt.details or "")
 
     def test_card_fits_discord_even_for_a_huge_script(self) -> None:
-        prompt = approvals.permission_prompt(_request("echo " + "x" * 20000 + " > /tmp/big"))
+        prompt = approvals.permission_prompt(
+            _request("echo " + "x" * 20000 + " > /tmp/big && systemctl restart nginx")
+        )
 
         assert len(prompt.question) <= 4096
+        assert "サービス `nginx` を再起動する" in prompt.question
         assert len(prompt.header) <= 256
 
     async def test_button_shows_script_without_answering(self) -> None:
@@ -193,6 +310,7 @@ class TestScriptIsBehindAButton:
 
         kwargs = interaction.response.send_message.await_args.kwargs
         assert kwargs["ephemeral"] is True and kwargs["file"].filename == "script.txt"
+        assert ("y" * 5000).encode() in kwargs["file"].fp.getvalue()
 
 
 class TestSecretsAreMasked:
