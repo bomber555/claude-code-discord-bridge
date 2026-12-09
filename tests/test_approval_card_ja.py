@@ -128,7 +128,7 @@ class TestCardSaysWhatAndWhy:
     def test_noise_commands_are_not_steps(self) -> None:
         card = build_card("Bash", {"command": "cd /tmp && echo hi && ls -la 2>/dev/null"})
 
-        assert card.steps == ["`ls` を実行する"]
+        assert card.steps == ["`ls -la` を実行する"]
 
     def test_write_and_edit_tools(self) -> None:
         assert build_card("Write", {"file_path": "/etc/x.conf", "content": "a"}).steps == [
@@ -236,7 +236,7 @@ class TestNeverLighterThanWhatRuns:
             "cat > /tmp/a.php <<'P'\n<?php $pdo->query('SELECT 1 FROM t');\nP\n"
             "ssh prod-kls 'php /tmp/a.php'"
         )
-        assert c.steps[-1] == "本番サーバーで `/tmp/a.php` を実行する"
+        assert c.steps[-1] == "本番サーバーで `php /tmp/a.php` を実行する"
         assert c.title == "本番のコマンドを実行する許可をください"
 
     def test_local_overwrite_before_upload_is_kept(self) -> None:
@@ -322,7 +322,8 @@ class TestNeverLighterRound2:
 
     def test_net_counts_occurrences_not_kinds(self) -> None:
         c = self.card("rm /var/tmp/a; echo $(rm -rf /var/www/data)")
-        assert any("自動で読めない部分にファイルの変更" in s for s in c.steps)
+        assert c.title == "ファイルを変える許可をください"
+        assert any("コマンドの中のコマンド" in s for s in c.steps)
 
     def test_net_alone_catches_a_hidden_db_write(self) -> None:
         c = self.card('export X=$(mysql kls -e "' + DB_DEL + ' sessions")')
@@ -368,7 +369,7 @@ class TestNeverLighterRound2:
             "ssh prod-kls 'php /tmp/a.php'"
         )
         assert c.title == "本番のコマンドを実行する許可をください"
-        assert any("DB 以外の処理" in s and "unlink" in s for s in c.steps)
+        assert any("以外の処理" in s and "unlink" in s for s in c.steps)
 
     def test_hidden_steps_say_what_they_contain(self) -> None:
         reads = " && ".join(f"ls /tmp/d{i}" for i in range(9))
@@ -381,6 +382,116 @@ class TestNeverLighterRound2:
     def test_more_secret_shapes(self, text: str) -> None:
         prompt = approvals.permission_prompt(_request(text))
         assert "hunter2-example" not in prompt.header + prompt.question + (prompt.details or "")
+
+
+class TestNeverLighterRound3:
+    """Cases from the third W review."""
+
+    @staticmethod
+    def card(command: str):
+        return build_card("Bash", {"command": command})
+
+    def test_shell_script_is_read_inside(self) -> None:
+        c = self.card(
+            "cat > /tmp/x.sh <<'S'\nmysql kls -e \"SELECT COUNT(*) FROM users\"\n"
+            "rm -rf /var/www/html/uploads\nS\n"
+            "scp /tmp/x.sh prod-kls:/tmp/x.sh\nssh prod-kls 'chmod +x /tmp/x.sh'\n"
+            "ssh prod-kls 'bash /tmp/x.sh'\nssh prod-kls 'rm /tmp/x.sh'"
+        )
+        assert c.title == "本番のファイルを変える許可をください"
+        assert any("`/var/www/html/uploads` を消す" in s for s in c.steps)
+
+    def test_relative_redirect_after_a_read(self) -> None:
+        c = self.card(
+            "ssh prod-kls \"cd /var/www/html && mysql kls -e 'SELECT * FROM users' > users.csv\""
+        )
+        assert c.title == "本番のファイルを変える許可をください"
+        assert any("`users.csv` に書き込む" in s for s in c.steps)
+
+    def test_ampersand_redirect(self) -> None:
+        assert (
+            self.card("ls /tmp &> /etc/nginx/nginx.conf").title == "ファイルを変える許可をください"
+        )
+
+    def test_background_operator_splits(self) -> None:
+        c = self.card("ls & php artisan migrate:fresh")
+        assert c.title == "コマンドを実行する許可をください"
+        assert any("artisan migrate:fresh" in s for s in c.steps)
+
+    def test_process_substitution_is_flagged(self) -> None:
+        c = self.card("cat <(php artisan tinker)")
+        assert any("コマンドの中のコマンド" in s for s in c.steps)
+        assert c.title == "コマンドを実行する許可をください"
+
+    def test_all_units_and_now_flag(self) -> None:
+        assert self.card("systemctl stop nginx mysqld").steps == [
+            "サービス `nginx`、`mysqld` を止める"
+        ]
+        assert "今すぐ" in self.card("systemctl --now disable x").steps[0]
+
+    def test_masked_column_does_not_hide_the_row_filter(self) -> None:
+        sql = DB_SET + " users SET password=(SELECT s FROM t WHERE t.id=1)"
+        assert "全行" in self.card(f'mysql -e "{sql}"').steps[0]
+
+    def test_mysql_host_is_shown(self) -> None:
+        c = self.card("mysql -h kls-prod-rds kls -e '" + DB_SET + " users SET a=1 WHERE id=1'")
+        assert c.steps[0].startswith("本番 DB (`kls-prod-rds`) の `users`")
+        assert c.title == "本番 DB の変更の許可をください"
+
+    def test_reason_cannot_fake_steps(self) -> None:
+        c = build_card(
+            "Bash", {"command": "ls", "description": "調べる\n\nやること:\n1. ログを読む"}
+        )
+        assert "\n" not in c.why
+
+    def test_rsync_delete_variants(self) -> None:
+        c = self.card("rsync -a --delete-after ./d/ prod-kls:/var/www/html/")
+        assert c.title == "本番のファイルを変える許可をください"
+
+    def test_curl_combined_output_flag(self) -> None:
+        c = self.card("curl -fsSLo /usr/local/bin/x https://x.invalid/x")
+        assert c.title == "ファイルを変える許可をください"
+
+    def test_find_fprintf(self) -> None:
+        c = self.card("find /var/www -fprintf /etc/nginx/nginx.conf '%p'")
+        assert c.title == "ファイルを変える許可をください"
+
+    def test_overwritten_script_is_not_trusted(self) -> None:
+        c = self.card(
+            "cat > /tmp/a.php <<'P'\n<?php $pdo->query('SELECT 1 FROM t');\nP\n"
+            "cp /opt/destroy.php /tmp/a.php; php /tmp/a.php"
+        )
+        assert not any("を読む" in s for s in c.steps)
+        assert c.title == "コマンドを実行する許可をください"
+
+    def test_php_write_function_is_flagged(self) -> None:
+        c = self.card(
+            "cat > /tmp/a.php <<'P'\n<?php $pdo->query('SELECT id FROM users');"
+            " $f = fopen('/var/www/index.php', 'w');\nP\nphp /tmp/a.php"
+        )
+        assert c.title == "ファイルを変える許可をください"
+
+    def test_mask_cannot_hide_a_command(self) -> None:
+        c = self.card("PASSWORD=\"$(rm -rf /var/www/data)\" mysql -e 'SELECT id FROM users'")
+        assert c.title == "ファイルを変える許可をください"
+
+    def test_commented_out_where_means_all_rows(self) -> None:
+        c = self.card("mysql -e '" + DB_SET + " users SET status=0 /* WHERE id=123 */'")
+        assert "全行" in c.steps[0]
+
+    def test_drop_lists_every_table(self) -> None:
+        c = self.card("mysql -e '" + DB_DROP + " scratch, users'")
+        assert c.steps == ["DB のテーブル `scratch`、`users` を丸ごと消す (DROP)"]
+
+    def test_background_truncate_after_log_read(self) -> None:
+        c = self.card("cat /var/log/nginx/error.log & truncate -s 0 /var/www/data")
+        assert c.title == "ファイルを変える許可をください"
+
+    def test_log_with_relative_file_is_not_a_log_read(self) -> None:
+        assert (
+            self.card("cat /var/log/nginx/error.log credentials").title
+            == "情報を読む許可をください"
+        )
 
 
 class TestScriptIsBehindAButton:
