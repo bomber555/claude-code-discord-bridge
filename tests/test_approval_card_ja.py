@@ -88,7 +88,9 @@ class TestCardSaysWhatAndWhy:
         )
 
         assert card.title == "本番のログを読む許可をください"
-        assert card.steps == ["本番サーバーの nginx のログ `/var/log/nginx/error.log` を読む"]
+        assert card.steps == [
+            "本番サーバーの nginx のログ `/var/log/nginx/error.log` を読む (sudo)"
+        ]
 
     def test_multi_step_flow_keeps_order(self) -> None:
         card = build_card(
@@ -98,7 +100,7 @@ class TestCardSaysWhatAndWhy:
 
         assert card.title == "サービスを操作する許可をください"
         assert card.steps == [
-            "サービス `php-fpm` を再起動する",
+            "サービス `php-fpm` を再起動する (sudo)",
             "`https://x.invalid/health` を読む",
         ]
 
@@ -111,7 +113,7 @@ class TestCardSaysWhatAndWhy:
     def test_ssh_with_options_still_reads_as_prod(self) -> None:
         card = build_card("Bash", {"command": "ssh -t prod-kls sudo systemctl restart nginx"})
 
-        assert card.steps == ["本番サーバーのサービス `nginx` を再起動する"]
+        assert card.steps == ["本番サーバーのサービス `nginx` を再起動する (sudo)"]
         assert card.title == "本番のサービスを操作する許可をください"
 
     def test_http_change(self) -> None:
@@ -182,7 +184,7 @@ class TestNeverLighterThanWhatRuns:
     def test_heredoc_to_rm_is_not_sql(self) -> None:
         c = self.card("rm /tmp/a <<'SQL'\nSELECT id FROM users\nSQL")
         assert "読み取り" not in c.title
-        assert c.steps == ["一時ファイル `/tmp/a` を消す"]
+        assert c.steps == ["ファイル `/tmp/a` を消す"]
 
     def test_sed_in_place_on_a_log_is_a_change(self) -> None:
         c = self.card("sed -i 'd' /var/log/nginx/error.log")
@@ -614,6 +616,124 @@ class TestNeverLighterRound4:
     def test_self_running_script_does_not_recurse_forever(self) -> None:
         c = self.card("cat > /tmp/x.sh <<'S'\nbash /tmp/x.sh\nS\nbash /tmp/x.sh")
         assert c.steps
+
+
+class TestNeverLighterRound5:
+    """Cases from the fifth W review — ordinary commands first."""
+
+    @staticmethod
+    def card(command: str):
+        return build_card("Bash", {"command": command})
+
+    def test_tmp_glob_not_created_here_is_not_scratch(self) -> None:
+        c = self.card("ssh prod-kls 'rm -rf /tmp/*; tail /var/log/nginx/error.log'")
+        assert c.title == "本番のファイルを変える許可をください"
+
+    def test_quoted_variable_delete_is_a_file_change(self) -> None:
+        assert self.card('rm -rf "$APP/storage"').title == "ファイルを変える許可をください"
+        assert self.card('cp "$S" /etc/x').title == "ファイルを変える許可をください"
+
+    def test_line_continuation_is_one_command(self) -> None:
+        c = self.card("rm -rf \\\n  /var/www/data")
+        assert c.steps == ["ファイル `/var/www/data` を消す"]
+
+    def test_multi_line_quoted_sql(self) -> None:
+        c = self.card("mysql kls -e \"\nSELECT id FROM users\nWHERE created > '2026-01-01'\n\"")
+        assert c.title == "DB の読み取りの許可をください"
+        assert c.steps == ["DB の `users` を読む (クエリ 1 本)"]
+
+    def test_digit_target_is_a_file(self) -> None:
+        assert (
+            self.card("cat /var/log/nginx/error.log >1").title == "ファイルを変える許可をください"
+        )
+
+    def test_append_does_not_replace_the_memory(self) -> None:
+        c = self.card(
+            "cat > /tmp/a.php <<'P'\n<?php file_put_contents('/var/www/html/index.html', '');\nP\n"
+            "cat >> /tmp/a.php <<'P'\n$pdo->query('SELECT 1 FROM t');\nP\n"
+            "php /tmp/a.php"
+        )
+        assert "読み取り" not in c.title
+        assert any("file_put_contents" in s for s in c.steps)
+
+    def test_require_other_file_is_shown(self) -> None:
+        c = self.card(
+            "cat > /tmp/a.php <<'P'\n<?php require '/var/www/bootstrap.php';"
+            " $pdo->query('SELECT id FROM users');\nP\nphp /tmp/a.php"
+        )
+        assert "読み取り" not in c.title
+        assert any("include/require" in s for s in c.steps)
+
+    def test_app_config_include_is_allowed(self) -> None:
+        c = self.card(
+            "cat > /tmp/a.php <<'P'\n"
+            "<?php include '/srv/app/application/config/production/database.php';"
+            " $pdo->query('SELECT id FROM users');\nP\nphp /tmp/a.php"
+        )
+        assert c.title == "本番 DB の読み取りの許可をください"  # the path says "production"
+
+    def test_escaped_quote_does_not_fake_a_where(self) -> None:
+        sql = DB_SET + " users SET message='can\\\\'t run WHERE id=123'"
+        assert "全行" in self.card(f'mysql -e "{sql}"').steps[0]
+
+    def test_long_where_is_not_cut(self) -> None:
+        cond = " AND ".join(f"c{i}=1" for i in range(30)) + " OR 1=1"
+        step = self.card(f"mysql -e '{DB_SET} users SET a=1 WHERE {cond}'").steps[0]
+        assert "条件が長い" in step
+
+    def test_quoted_user_password_is_masked(self) -> None:
+        prompt = approvals.permission_prompt(
+            _request("curl -u 'admin:hunter2-example' https://x.invalid")
+        )
+        assert "hunter2-example" not in prompt.question + (prompt.details or "")
+
+    def test_password_with_shell_chars_is_fully_masked(self) -> None:
+        c = self.card("mysqldump -p'Ab;cd&ef-hunter2' kls users")
+        assert "hunter2" not in "".join(c.steps)
+
+    def test_url_without_scheme(self) -> None:
+        assert "localhost:8080/x" in self.card("curl -s localhost:8080/x").steps[0]
+
+    def test_sudo_is_shown(self) -> None:
+        assert self.card("sudo systemctl restart nginx").steps[0].endswith("(sudo)")
+
+    def test_session_statements_are_neutral(self) -> None:
+        c = self.card("mysql -e 'SET NAMES utf8mb4; USE kls; SELECT id FROM users'")
+        assert c.title == "DB の読み取りの許可をください"
+
+    def test_log_pipeline_is_a_log_read(self) -> None:
+        c = self.card(
+            "ssh prod-kls 'grep 500 /var/log/nginx/access.log"
+            ' | awk "{print \\$1}" | sort | uniq -c\''
+        )
+        assert c.title == "本番のログを読む許可をください"
+
+    def test_escaped_quote_in_echo_does_not_swallow_the_next_command(self) -> None:
+        c = self.card('echo "a\\"b" && php artisan migrate:fresh')
+        assert any("artisan migrate:fresh" in s for s in c.steps)
+
+    def test_heredoc_word_inside_quotes_is_not_a_heredoc(self) -> None:
+        c = self.card("echo 'use <<EOF to start'\nrm -rf /var/www/data")
+        assert any("`/var/www/data` を消す" in s for s in c.steps)
+
+    def test_uppercase_callback_name(self) -> None:
+        c = self.card(
+            "cat > /tmp/a.php <<'P'\n"
+            "<?php $pdo->query('SELECT 1 FROM t'); array_map('UNLINK', $x);\nP\n"
+            "php /tmp/a.php"
+        )
+        assert any("unlink" in s for s in c.steps)
+
+    def test_mysql_tee_writes_a_file(self) -> None:
+        assert (
+            self.card("mysql --tee=/var/www/out.txt -e 'SELECT 1'").title
+            == "ファイルを変える許可をください"
+        )
+
+    def test_net_alone_catches_a_delete_in_an_assignment(self) -> None:
+        c = self.card("x=$(rm -rf /var/www/data)")
+        assert c.title == "ファイルを変える許可をください"
+        assert any(s.startswith("自動で読めない部分にファイルの変更") for s in c.steps)
 
 
 class TestScriptIsBehindAButton:

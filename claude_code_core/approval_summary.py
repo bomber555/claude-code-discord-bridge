@@ -73,7 +73,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(--(?:password|passwd|token|secret|api-key)[\s=]+)" + _VALUE), r"\1***"),
     (re.compile(r"(\b(?:mysql\w*|mariadb\w*)\b[^\n|;]*?\s-p)(?!\s)" + _VALUE), r"\1***"),
     (re.compile(r"(\bsshpass\s+-p\s*)" + _VALUE), r"\1***"),
-    (re.compile(r"(\s(?:-u|--user)\s+[^:\s'\"]+:)[^\s'\";&|]+"), r"\1***"),
+    (re.compile(r"(\s(?:-u|--user)\s+['\"]?[^:\s'\"]+:)[^\s'\"]+"), r"\1***"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "gh*_***"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "github_pat_***"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "sk-***"),
@@ -161,7 +161,16 @@ def _short(text: str, limit: int = 60) -> str:
 
 def _cmdline(toks: list[str]) -> str:
     """A command shown as typed (shortened), so no argument is silently dropped."""
-    return f"`{_short(' '.join(toks), 120)}`"
+    shown: list[str] = []
+    prev = ""
+    for t in toks:
+        if re.match(r"^-p\S", t) and toks and toks[0].startswith(("mysql", "mariadb")):
+            t = "-p***"
+        elif prev in {"-u", "--user", "-p", "--password", "--token"} and (":" in t or prev != "-u"):
+            t = (t.split(":", 1)[0] + ":***") if prev in {"-u", "--user"} else "***"
+        shown.append(t)
+        prev = t
+    return f"`{_short(' '.join(shown), 120)}`"
 
 
 # ---------------------------------------------------------------------------
@@ -191,8 +200,16 @@ def _split_top_level(line: str) -> list[tuple[str, str]]:
         ch = line[i]
         if quote:
             buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < len(line):
+                buf.append(line[i + 1])
+                i += 2
+                continue
             if ch == quote:
                 quote = ""
+        elif ch == "\\" and i + 1 < len(line):
+            buf.append(line[i : i + 2])
+            i += 2
+            continue
         elif ch in "'\"":
             quote = ch
             buf.append(ch)
@@ -214,6 +231,35 @@ def _split_top_level(line: str) -> list[tuple[str, str]]:
     return [(p.strip(), op) for p, op in parts if p.strip()]
 
 
+def _quote_open(text: str) -> bool:
+    """Whether ``text`` ends inside an unclosed shell quote."""
+    quote = ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch == "\\":
+            i += 2
+            continue
+        elif ch in "'\"":
+            quote = ch
+        i += 1
+    return bool(quote)
+
+
+def _heredoc_marker(line: str) -> re.Match[str] | None:
+    """The first ``<<WORD`` that is not inside quotes."""
+    for m in _HEREDOC_RE.finditer(line):
+        if not _quote_open(line[: m.start()]):
+            return m
+    return None
+
+
 def _split_commands(script: str) -> list[_Cmd]:
     """Commands in order, each with what it reads on stdin, if anything."""
     lines = script.splitlines()
@@ -224,7 +270,14 @@ def _split_commands(script: str) -> list[_Cmd]:
         i += 1
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        marker = _HEREDOC_RE.search(line)
+        # One logical line: "\" continuations and quotes that span lines.
+        while i < len(lines) and (line.endswith("\\") or _quote_open(line)):
+            if line.endswith("\\") and not _quote_open(line[:-1]):
+                line = line[:-1] + " " + lines[i]
+            else:
+                line = line + "\n" + lines[i]
+            i += 1
+        marker = _heredoc_marker(line)
         body_lines: list[str] = []
         broken = False
         if marker:
@@ -243,7 +296,7 @@ def _split_commands(script: str) -> list[_Cmd]:
         for piece, op in _split_top_level(line):
             cmd = _Cmd(piece, piped)
             piped = ""
-            if marker and _HEREDOC_RE.search(piece):
+            if marker and _heredoc_marker(piece):
                 cmd.body = "\n".join(body_lines)
                 cmd.broken = broken
             if op == "|":
@@ -269,11 +322,11 @@ def _harmless(target: str) -> bool:
     return (
         target in {"-", ""}
         or target.startswith(_HARMLESS_DEV)
-        or bool(re.fullmatch(r"&?\d", target))
+        or bool(re.fullmatch(r"&\d", target))
     )
 
 
-def _scan_redirects(text: str) -> tuple[str, list[str]]:
+def _scan_redirects(text: str) -> tuple[str, list[str], set[str]]:
     """Remove unquoted ``>`` redirections; return the rest and the files written.
 
     Quote-aware, so ``'SELECT ...'>/var/www/u.csv`` (no space) is a write and
@@ -281,6 +334,7 @@ def _scan_redirects(text: str) -> tuple[str, list[str]]:
     """
     out: list[str] = []
     targets: list[str] = []
+    appends: set[str] = set()
     quote = ""
     i = 0
     n = len(text)
@@ -288,6 +342,10 @@ def _scan_redirects(text: str) -> tuple[str, list[str]]:
         ch = text[i]
         if quote:
             out.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
             if ch == quote:
                 quote = ""
             i += 1
@@ -306,7 +364,8 @@ def _scan_redirects(text: str) -> tuple[str, list[str]]:
             if out and out[-1] in "0123456789&" and (len(out) == 1 or out[-2] in " \t"):
                 out.pop()
             j = i + 1
-            if j < n and text[j] == ">":
+            append = j < n and text[j] == ">"
+            if append:
                 j += 1
             if j < n and text[j] == "&":  # >&2 — duplicate a descriptor
                 j += 1
@@ -331,12 +390,14 @@ def _scan_redirects(text: str) -> tuple[str, list[str]]:
                 target = text[start:j]
             if not _harmless(target):
                 targets.append(target)
+                if append:
+                    appends.add(target)
             out.append(" ")
             i = j
             continue
         out.append(ch)
         i += 1
-    return "".join(out), targets
+    return "".join(out), targets, appends
 
 
 def _drop_inputs(toks: list[str]) -> list[str]:
@@ -364,7 +425,8 @@ _SQL_START_RE = re.compile(
     r"(?is)^\s*(SELECT|EXPLAIN|SHOW|DESCRIBE|DESC|WITH|UPDATE|INSERT|REPLACE|DELETE|"
     r"ALTER|DROP|TRUNCATE|CREATE|RENAME|CALL|GRANT|REVOKE|LOAD|SET|USE)\b"
 )
-_READ_START_RE = re.compile(r"(?is)^\s*(SELECT|EXPLAIN|SHOW|DESCRIBE|DESC)\b")
+_READ_START_RE = re.compile(r"(?is)^\s*(SELECT|EXPLAIN|SHOW|DESCRIBE|DESC|WITH)\b")
+_NEUTRAL_SQL_RE = re.compile(r"(?is)^\s*(USE\s+\w+|SET\s+(?:NAMES|CHARACTER\s+SET|SESSION|@))")
 _OUTFILE_RE = re.compile(r"(?is)\bINTO\s+(?:OUTFILE|DUMPFILE)\s+['\"]([^'\"]+)['\"]")
 _FROM_RE = re.compile(r"(?i)\b(?:FROM|JOIN)\s+`?([A-Za-z_][\w.]*)`?")
 _AGG_RE = re.compile(r"(?i)\b(COUNT|SUM|AVG|MAX|MIN|GROUP\s+BY)\b")
@@ -401,9 +463,14 @@ def _top_level_where(text: str) -> tuple[str, str]:
     depth = 0
     quote = ""
     upper = text.upper()
+    escaped = False
     for i, ch in enumerate(text):
         if quote:
-            if ch == quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
                 quote = ""
             continue
         if ch in "'\"":
@@ -470,7 +537,12 @@ def _split_sql(sql: str) -> list[tuple[str, bool]]:
 
 
 def _where_text(where: str) -> str:
-    return f" (WHERE {_short(where)})" if where.strip() else " (WHERE なし・全行)"
+    if not where.strip():
+        return " (WHERE なし・全行)"
+    flat = " ".join(where.split())
+    if len(flat) > 80:
+        return " (WHERE の条件が長いので「スクリプトを見る」で確認)"
+    return f" (WHERE {_short(flat, 81)})"
 
 
 def _set_columns(set_part: str) -> list[str]:
@@ -515,6 +587,8 @@ def _sql_steps(sql: str, db: str) -> list[_Step]:
         pending_tables, pending_reads, pending_agg = [], 0, False
 
     for stmt, commented in _split_sql(sql):
+        if _NEUTRAL_SQL_RE.match(stmt) and not commented:
+            continue
         if (
             _READ_START_RE.match(stmt)
             and not _ANY_DB_WRITE_RE.search(stmt)
@@ -577,7 +651,7 @@ def _sql_steps(sql: str, db: str) -> list[_Step]:
 
 #: PHP calls a "read the DB and print" script may make. Anything else is shown.
 _PHP_READ_ONLY_CALLS = {
-    "define", "include", "require", "include_once", "require_once", "explode", "implode",
+    "define", "explode", "implode",
     "stream_get_contents", "trim", "rtrim", "ltrim", "preg_match", "preg_split", "json_encode",
     "json_decode", "count", "is_array", "is_string", "is_numeric", "intval", "strval",
     "sprintf", "printf", "print", "print_r", "var_dump", "var_export", "array_map",
@@ -642,8 +716,15 @@ def _php_extra_calls(code: str) -> list[str]:
         if name not in _PHP_READ_ONLY_CALLS and name not in calls:
             calls.append(name)
     for lit in literals:
-        if lit.strip() in _PHP_DANGER_NAMES and lit.strip() not in calls:
-            calls.append(lit.strip())
+        name = lit.strip().lower()
+        if name in _PHP_DANGER_NAMES and name not in calls:
+            calls.append(name)
+    # include/require run another file. Only the application's config is allowed.
+    included = re.findall(r"\b(?:include|require)(?:_once)?\b\s*\(?\s*(['\"])([^'\"]*)\1", code)
+    total = len(re.findall(r"\b(?:include|require)(?:_once)?\b", stripped))
+    allowed = sum(1 for _q, path in included if "/application/config/" in path)
+    if total > allowed:
+        calls.append("include/require (別のファイルを実行)")
     if "`" in stripped:
         calls.append("`…`")
     return calls
@@ -680,7 +761,12 @@ _STDIN_READERS = {
 _INTERPRETERS = {"php", "python", "python3", "node", "bash", "sh", "ruby", "perl"}
 _LOG_READERS = {"cat", "tail", "head", "grep", "zcat", "zgrep", "less", "wc"}
 #: Commands that only look (writes are caught from redirect tokens before this).
-_PLAIN_READERS = {"ls", "cat", "head", "tail", "grep", "wc", "stat", "df", "du", "ps", "id", "pwd"}
+_PLAIN_READERS = {
+    "ls", "cat", "head", "tail", "grep", "zgrep", "zcat", "less", "wc", "stat", "df", "du",
+    "ps", "id", "pwd", "sort", "uniq", "cut", "tr", "jq", "column", "awk", "nl", "rev",
+}  # fmt: skip
+#: Commands whose meaning changes with an unexpanded $VAR in their arguments.
+_VAR_SENSITIVE = {"find", "curl", "systemctl", "service"} | _PLAIN_READERS
 _NOISE = {"echo", "printf", "cd", "true", "sleep", "date", ":"}
 _SERVICE_VERBS = {
     "restart": "再起動する",
@@ -730,6 +816,8 @@ class _Ctx:
     #: Contents of files written by a heredoc, keyed by (host, path). A path
     #: written any other way afterwards is forgotten.
     files: dict[tuple[str, str], str] = field(default_factory=dict)
+    #: /tmp paths this request itself created; only these are scratch.
+    created: set[tuple[str, str]] = field(default_factory=set)
     depth: int = 0
 
     def forget(self, host: str, path: str) -> None:
@@ -737,7 +825,7 @@ class _Ctx:
 
 
 def _curl_steps(args: list[str], of: str, host: str) -> list[_Step]:
-    urls = [t for t in args[1:] if t.startswith("http")]
+    urls: list[str] = []
     method = ""
     sends = False
     unknown: list[str] = []
@@ -757,8 +845,8 @@ def _curl_steps(args: list[str], of: str, host: str) -> list[_Step]:
     while i < len(args):
         t = args[i]
         nxt = args[i + 1] if i + 1 < len(args) else ""
-        if t.startswith("http") or not t.startswith("-"):
-            pass
+        if not t.startswith("-"):
+            urls.append(t)
         elif t.startswith("--"):
             name, eq, inline = t.partition("=")
             role = _CURL_LONG_ARG.get(name)
@@ -812,7 +900,7 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
     where = _place(host)
     at = f"{where}で " if where else ""
     of = f"{where}の" if where else ""
-    clean, redirects = _scan_redirects(text)
+    clean, redirects, appends = _scan_redirects(text)
     raw = _tokens(clean)
     if raw is None or cmd.broken:
         return [
@@ -823,12 +911,20 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
     # "cat > /tmp/x <<EOF" — a file written from a heredoc, remembered by content.
     if toks[:1] == ["cat"] and len(toks) == 1 and len(redirects) == 1:
         path = redirects[0]
-        if cmd.body:
+        appending = path in appends
+        if cmd.body and not appending:
             ctx.files[(host, path)] = cmd.body
+        elif cmd.body and (host, path) in ctx.files:
+            ctx.files[(host, path)] += "\n" + cmd.body
         else:
-            ctx.forget(host, path)  # content from elsewhere (< file): unknown
+            ctx.forget(host, path)  # content from elsewhere (< file) or appended to unknown
+        if not appending:
+            ctx.created.add((host, path))
         label = "一時ファイル" if _is_temp(path) else "ファイル"
-        verb = f"{where}に{label} `{path}` を置く" if where else f"{label} `{path}` を作る"
+        if appending:
+            verb = f"{of}{label} `{path}` に追記する"
+        else:
+            verb = f"{where}に{label} `{path}` を置く" if where else f"{label} `{path}` を作る"
         step = _file_step(verb, path, host)
         step.temp_upload = _is_temp(path) and bool(cmd.body)
         step.keep_memory = True
@@ -839,6 +935,10 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
         ctx.forget(host, target)
         writes.append(_file_step(f"{of}出力をファイル `{target}` に書き込む", target, host))
     steps = _describe_args(cmd, toks, host, db_name, ctx, where, at, of) + writes
+    if toks[:1] == ["sudo"]:
+        for step in steps:
+            if not step.text.endswith("(sudo)"):
+                step.text += " (sudo)"
     if any(s.kind not in _SAFE_KINDS and not s.keep_memory for s in steps):
         # Something changed between writing a file and running it: what a
         # remembered file contains is no longer known.
@@ -919,6 +1019,8 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
                 f"`{src}` を{_place(h)}の{label} `{p}` に送って置く{shown_flags}", p, h
             )
             step.keep_memory = (h, p) in ctx.files
+            if _is_temp(p) and len(args) == 2:
+                ctx.created.add((h, p))
             if any(f.startswith(("--del", "--remove")) for f in flags):
                 step.kind = "file"
                 step.text += "。宛先にしか無いファイル・送り元のファイルを消すことがある"
@@ -937,7 +1039,11 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
             ]
         return [_Step(f"{of}{_cmdline(toks)} を実行する", "file", host=host)]
 
-    if any("$" in t for t in toks[1:]) and name not in {"mysql", "mariadb"} | _INTERPRETERS:
+    var_args = [t for t in toks[1:] if not t.startswith("-")]
+    if name in {"awk", "grep", "zgrep"} and var_args:
+        var_args = var_args[1:]  # the program / pattern uses $ for its own meaning
+    has_var = any("$" in t for t in var_args)
+    if has_var and name in _VAR_SENSITIVE:
         return [
             _Step(f"{at}{_cmdline(toks)} を実行する (変数の中身は読めず)", "unknown", host=host)
         ]
@@ -962,6 +1068,12 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
             elif t.startswith("--host="):
                 h = t.split("=", 1)[1]
                 db = f"本番 DB (`{h}`)" if _PROD_RE.search(h) else f"DB (`{h}`)"
+            elif t.startswith("--tee") or t == "-T":
+                return [
+                    _Step(
+                        f"{at}{_cmdline(toks)} を実行する (結果をファイルに書く)", "file", host=host
+                    )
+                ]
     if sql:
         steps = _sql_steps(sql, db)
         if name in _INTERPRETERS and len(toks) > 1 and steps:
@@ -1001,8 +1113,9 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
         paths = [t for t in toks[1:] if not t.startswith("-")]
         for p in paths:
             ctx.forget(host, p)
-        label = "一時ファイル" if paths and all(_is_temp(p) for p in paths) else "ファイル"
-        kind = "temp" if label == "一時ファイル" else "file"
+        scratch = paths and all(_is_temp(p) and (host, p) in ctx.created for p in paths)
+        label = "一時ファイル" if scratch else "ファイル"
+        kind = "temp" if scratch else "file"
         listed = "、".join(f"`{p}`" for p in paths[:5]) + (
             f" ほか {len(paths) - 5} 件" if len(paths) > 5 else ""
         )
@@ -1124,6 +1237,14 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
 
     if name in _NOISE:
         return []
+    if name == "sort" and any(t == "-o" or t.startswith(("-o", "--output")) for t in toks[1:]):
+        return [_Step(f"{at}{_cmdline(toks)} を実行する (結果をファイルに書く)", "file", host=host)]
+    if name == "uniq" and len([t for t in toks[1:] if not t.startswith("-")]) >= 2:
+        return [_Step(f"{at}{_cmdline(toks)} を実行する (結果をファイルに書く)", "file", host=host)]
+    if name == "awk" and any(
+        re.search(r">|\bsystem\b|\||getline|fflush", t) for t in toks[1:] if not t.startswith("-")
+    ):
+        return [_Step(f"{at}{_cmdline(toks)} を実行する", "unknown", host=host)]
     if name in _PLAIN_READERS:
         args = " ".join(t for t in toks[1:] if not t.startswith("-"))
         text = (
@@ -1231,9 +1352,10 @@ _NET_TEXT = "自動で読めない部分に{label}が含まれます (スクリ�
 def _safety_net(raw_script: str, steps: list[_Step]) -> list[_Step]:
     """Add a step for each kind the script contains but no step shows."""
     kinds = {s.kind for s in steps}
+    unreadable = "unknown" in kinds
     extra = []
     for kind, pattern in _NET_RULES:
-        if kind in kinds and kind != "unknown":
+        if kind in kinds and kind != "unknown" and not unreadable:
             continue
         if not pattern.search(raw_script):
             continue
