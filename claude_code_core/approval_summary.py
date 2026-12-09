@@ -159,12 +159,20 @@ def _short(text: str, limit: int = 60) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)^-{0,2}[A-Z0-9_-]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|PRIVATE[_-]?KEY|"
+    r"ACCESS[_-]?KEY|CREDENTIAL|MYSQL_PWD)[A-Z0-9_-]*="
+)
+
+
 def _cmdline(toks: list[str]) -> str:
     """A command shown as typed (shortened), so no argument is silently dropped."""
     shown: list[str] = []
     prev = ""
     for t in toks:
-        if re.match(r"^-p\S", t) and toks and toks[0].startswith(("mysql", "mariadb")):
+        if _SECRET_ASSIGN_RE.match(t):
+            t = t.split("=", 1)[0] + "=***"
+        elif re.match(r"^-p\S", t) and toks and toks[0].startswith(("mysql", "mariadb")):
             t = "-p***"
         elif prev in {"-u", "--user", "-p", "--password", "--token"} and (":" in t or prev != "-u"):
             t = (t.split(":", 1)[0] + ":***") if prev in {"-u", "--user"} else "***"
@@ -400,21 +408,25 @@ def _scan_redirects(text: str) -> tuple[str, list[str], set[str]]:
     return "".join(out), targets, appends
 
 
-def _drop_inputs(toks: list[str]) -> list[str]:
-    """Arguments without ``< file`` input redirections."""
+def _drop_inputs(toks: list[str]) -> tuple[list[str], list[str]]:
+    """Arguments without ``< file`` input redirections, and those input files."""
     args: list[str] = []
+    inputs: list[str] = []
     i = 0
     while i < len(toks):
         t = toks[i]
         if t == "<":
+            if i + 1 < len(toks):
+                inputs.append(toks[i + 1])
             i += 2
             continue
         if t.startswith("<") and not t.startswith(("<<", "<(")):
+            inputs.append(t[1:])
             i += 1
             continue
         args.append(t)
         i += 1
-    return args
+    return args, inputs
 
 
 # ---------------------------------------------------------------------------
@@ -426,7 +438,10 @@ _SQL_START_RE = re.compile(
     r"ALTER|DROP|TRUNCATE|CREATE|RENAME|CALL|GRANT|REVOKE|LOAD|SET|USE)\b"
 )
 _READ_START_RE = re.compile(r"(?is)^\s*(SELECT|EXPLAIN|SHOW|DESCRIBE|DESC|WITH)\b")
-_NEUTRAL_SQL_RE = re.compile(r"(?is)^\s*(USE\s+\w+|SET\s+(?:NAMES|CHARACTER\s+SET|SESSION|@))")
+_NEUTRAL_SQL_RE = re.compile(
+    r"(?is)^\s*(USE\s+\w+|SET\s+(?:NAMES|CHARACTER\s+SET|SESSION\s+\w|@(?!@))"
+    r"|BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK)\b"
+)
 _OUTFILE_RE = re.compile(r"(?is)\bINTO\s+(?:OUTFILE|DUMPFILE)\s+['\"]([^'\"]+)['\"]")
 _FROM_RE = re.compile(r"(?i)\b(?:FROM|JOIN)\s+`?([A-Za-z_][\w.]*)`?")
 _AGG_RE = re.compile(r"(?i)\b(COUNT|SUM|AVG|MAX|MIN|GROUP\s+BY)\b")
@@ -449,9 +464,9 @@ _ALTER_RE = re.compile(
 )
 #: Anything in a script that looks like a DB write, wherever it appears.
 _ANY_DB_WRITE_RE = re.compile(
-    r"(?i)\b(?:UPDATE\s+\S+\s+(?:\w+\s+)?SET\b|INSERT\s+(?:IGNORE\s+)?INTO\b|REPLACE\s+INTO\b"
-    r"|DELETE\s+FROM\b|(?:ALTER|DROP|CREATE|RENAME)\s+(?:TABLE|DATABASE|SCHEMA|INDEX|VIEW)\b"
-    r"|TRUNCATE\s+\w+|CALL\s+\w+\s*\()"
+    r"(?i)\b(?:UPDATE\b[^;]*?\bSET\b|INSERT\s+(?:IGNORE\s+)?INTO\b|REPLACE\s+INTO\b"
+    r"|DELETE\b[^;]*?\bFROM\b|(?:ALTER|DROP|CREATE|RENAME)\s+(?:TABLE|DATABASE|SCHEMA|INDEX|VIEW)\b"
+    r"|TRUNCATE\s+\w+|CALL\s+\w+\s*\(|GRANT\b|REVOKE\b|SET\s+@@)"
     r"|->(?:exec|update|delete|insert|truncate)\s*\("
 )
 _ANY_DB_READ_RE = re.compile(r"(?is)\bSELECT\b.{0,2000}?\bFROM\b")
@@ -479,7 +494,12 @@ def _top_level_where(text: str) -> tuple[str, str]:
             depth += 1
         elif ch == ")":
             depth -= 1
-        elif depth == 0 and upper.startswith("WHERE", i) and (i == 0 or not text[i - 1].isalnum()):
+        elif (
+            depth == 0
+            and upper.startswith("WHERE", i)
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+            and not (text[i + 5 : i + 6].isalnum() or text[i + 5 : i + 6] == "_")
+        ):
             return text[:i], text[i + 5 :]
     return text, ""
 
@@ -637,7 +657,7 @@ def _sql_steps(sql: str, db: str) -> list[_Step]:
             steps.append(_Step(f"{db} の `{m.group(1)}` の全行を消す (TRUNCATE)", "db_write"))
         elif m := _ALTER_RE.match(stmt):
             steps.append(
-                _Step(f"{db} の `{m.group(2)}` の構造を変える ({m.group(1).upper()})", "db_write")
+                _Step(f"{db} の `{m.group(2)}` の構造を変える (`{_short(stmt, 80)}`)", "db_write")
             )
         elif (m := _INSERT_RE.match(stmt)) and "DUPLICATE KEY" not in stmt.upper():
             steps.append(_Step(f"{db} の `{m.group(1)}` に行を足す", "db_write"))
@@ -659,7 +679,8 @@ _PHP_READ_ONLY_CALLS = {
     "substr", "str_replace", "strtolower", "strtoupper", "foreach", "for", "if", "elseif",
     "while", "isset", "empty", "PDO", "query", "fetch", "fetchAll", "fetchColumn",
     "setAttribute", "array", "list", "echo", "date", "microtime", "number_format",
-    "getenv",
+    "getenv", "catch", "switch", "function", "fn", "return", "die", "exit", "throw",
+    "Exception", "RuntimeException", "PDOException", "max", "min", "round", "floor", "ceil",
 }  # fmt: skip
 _PHP_CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 #: Function names that change something, also when passed as a string callback.
@@ -767,7 +788,7 @@ _PLAIN_READERS = {
 }  # fmt: skip
 #: Commands whose meaning changes with an unexpanded $VAR in their arguments.
 _VAR_SENSITIVE = {"find", "curl", "systemctl", "service"} | _PLAIN_READERS
-_NOISE = {"echo", "printf", "cd", "true", "sleep", "date", ":"}
+_NOISE = {"echo", "printf", "cd", "true", "sleep", ":"}
 _SERVICE_VERBS = {
     "restart": "再起動する",
     "stop": "止める",
@@ -906,7 +927,43 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
         return [
             _Step(f"{at}読めないコマンドを実行する (`{_short(text, 40)}`)", "unknown", host=host)
         ]
-    toks = _drop_inputs(raw)
+    toks, inputs = _drop_inputs(raw)
+    if inputs and toks:
+        first = toks[0] if toks[0] != "sudo" else (toks[1] if len(toks) > 1 else "")
+        first = first.rsplit("/", 1)[-1]
+        listed = "、".join(f"`{x}`" for x in inputs)
+        if first in {"mysql", "mariadb", "psql"}:
+            return [
+                _Step(
+                    f"{at}{listed} の SQL を{where or ''}DB で実行する (中身は読めず)",
+                    "db_write",
+                    host=host,
+                )
+            ]
+        if first in _INTERPRETERS:
+            return [
+                _Step(f"{at}{listed} のスクリプトを実行する (中身は読めず)", "unknown", host=host)
+            ]
+        if first == "ssh":
+            # The input goes to the remote command: name it by what runs there.
+            target = next((t for t in toks[1:] if not t.startswith("-")), "")
+            rplace = _place(target.split("@")[-1]) or "接続先"
+            names = {t.rsplit("/", 1)[-1] for t in toks[2:]}
+            if names & {"mysql", "mariadb", "psql"}:
+                return [
+                    _Step(
+                        f"{rplace}で {listed} の SQL を DB で実行する (中身は読めず)",
+                        "db_write",
+                        host=target,
+                    )
+                ]
+            return [
+                _Step(
+                    f"{rplace}で {listed} を流し込んで実行する (中身は読めず)",
+                    "unknown",
+                    host=target,
+                )
+            ]
 
     # "cat > /tmp/x <<EOF" — a file written from a heredoc, remembered by content.
     if toks[:1] == ["cat"] and len(toks) == 1 and len(redirects) == 1:
@@ -960,6 +1017,20 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
                 toks.pop(0)
     while toks and re.match(r"^[A-Za-z_]\w*=", toks[0]):
         toks = toks[1:]  # VAR=value prefixes
+    # Shell keywords: describe the command they introduce; loop headers are not steps.
+    while toks and toks[0] in {"do", "then", "else", "elif", "if", "while", "until", "!", "{"}:
+        toks = toks[1:]
+    if toks and toks[0] in {"done", "fi", "esac", "}", "for", "case", "select"}:
+        return []
+    # Wrappers that run another command.
+    while toks and toks[0] in {"timeout", "nohup", "nice", "env", "time", "stdbuf", "ionice"}:
+        toks = toks[1:]
+        while toks and (toks[0].startswith("-") or re.fullmatch(r"\d+[smhd]?", toks[0])):
+            toks = toks[1:]
+    if toks and toks[0] == "xargs":
+        toks = [t for t in toks[1:] if not t.startswith("-")] or ["xargs"]
+        if toks[0] in {"rm", "unlink", "shred", "rmdir", "mv", "cp", "chmod", "chown"}:
+            return [_Step(f"{of}`xargs {toks[0]}` で渡されたファイルを処理する", "file", host=host)]
     if not toks:
         return []
     name = toks[0].rsplit("/", 1)[-1]
@@ -1029,14 +1100,15 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
             h, _, p = args[0].partition(":")
             dest = args[-1]
             ctx.forget(host, dest)
-            return [
-                _file_step(
-                    f"{_place(h.split('@')[-1])}の `{p}` を手元の `{dest}` に"
-                    f"取ってくる{shown_flags}",
-                    dest,
-                    "",
-                )
-            ]
+            step = _file_step(
+                f"{_place(h.split('@')[-1])}の `{p}` を手元の `{dest}` に取ってくる{shown_flags}",
+                dest,
+                "",
+            )
+            if any(f.startswith(("--del", "--remove")) for f in flags):
+                step.kind = "file"
+                step.text += "。手元にしか無いファイルを消すことがある"
+            return [step]
         return [_Step(f"{of}{_cmdline(toks)} を実行する", "file", host=host)]
 
     var_args = [t for t in toks[1:] if not t.startswith("-")]
@@ -1049,11 +1121,14 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
         ]
 
     # SQL on stdin (heredoc / piped) or via mysql -e, only for commands that read it.
-    sql = (
-        cmd.body
-        if name in _STDIN_READERS and name not in {"cat", "tee"} and _looks_like_sql(cmd.body)
-        else ""
-    )
+    if name in {"mysql", "mariadb", "psql"}:
+        sql = cmd.body  # whatever it is, the DB runs it
+    else:
+        sql = (
+            cmd.body
+            if name in _STDIN_READERS and name not in {"cat", "tee"} and _looks_like_sql(cmd.body)
+            else ""
+        )
     if name in {"mysql", "mariadb"}:
         for i, t in enumerate(toks):
             if t in {"-e", "--execute"} and i + 1 < len(toks):
@@ -1062,6 +1137,11 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
                 sql = t.split("=", 1)[1]
             elif t.startswith("-e") and len(t) > 2:
                 sql = t[2:]
+            elif re.fullmatch(r"-[A-Za-z]+e", t) and i + 1 < len(toks):  # -Ne, -BNe
+                sql = toks[i + 1]
+            elif t.startswith("-h") and len(t) > 2:
+                h = t[2:]
+                db = f"本番 DB (`{h}`)" if _PROD_RE.search(h) else f"DB (`{h}`)"
             elif t in {"-h", "--host"} and i + 1 < len(toks):
                 h = toks[i + 1]
                 db = f"本番 DB (`{h}`)" if _PROD_RE.search(h) else f"DB (`{h}`)"
@@ -1133,7 +1213,9 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
             )
         ]
 
-    if name == "sed" and any(t.startswith("-i") or t == "--in-place" for t in toks[1:]):
+    if name == "sed" and any(
+        re.match(r"^-[A-Za-z]*i", t) or t.startswith("--in-place") for t in toks[1:]
+    ):
         target = toks[-1]
         ctx.forget(host, target)
         return [_file_step(f"{of}ファイル `{target}` を書き換える", target, host)]
@@ -1169,7 +1251,22 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
         units = words[1:]
         if name == "service" and len(words) >= 2:
             verb, units = words[1], [words[0]]
-        if name == "systemctl" and verb in _SYSTEMCTL_READS and not flags:
+        display = {
+            "--no-pager",
+            "-l",
+            "--full",
+            "-n",
+            "--lines",
+            "--plain",
+            "--no-legend",
+            "-a",
+            "--all",
+        }
+        if (
+            name == "systemctl"
+            and verb in _SYSTEMCTL_READS
+            and all(f in display or f.startswith(("--lines=", "-n")) for f in flags)
+        ):
             shown = "、".join(f"`{u}`" for u in units) or "一覧"
             return [_Step(f"{of}サービス {shown} の状態を見る", "read", host=host)]
         if verb in _SERVICE_VERBS and not (set(flags) - {"--now", "-q", "--quiet", "--no-block"}):
@@ -1194,7 +1291,7 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
     if name in {"dnf", "yum", "apt", "apt-get", "pip", "pip3", "npm", "composer"} and len(toks) > 1:
         return [_Step(f"{of}{_cmdline(toks)} を実行する (パッケージの変更)", "service", host=host)]
 
-    if name == "git" and len(toks) > 1 and toks[1] == "push":
+    if name == "git" and "push" in toks[1:]:
         return [_Step(f"{_cmdline(toks)} を実行する", "publish")]
     if name == "gh" and toks[1:3] == ["pr", "merge"]:
         return [_Step(f"{_cmdline(toks)} を実行する", "publish")]
@@ -1237,12 +1334,24 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
 
     if name in _NOISE:
         return []
-    if name == "sort" and any(t == "-o" or t.startswith(("-o", "--output")) for t in toks[1:]):
+    if name == "date":
+        if any(t in {"-s", "--set"} or t.startswith(("--set=", "-s")) for t in toks[1:]):
+            return [_Step(f"{of}時刻を変える ({_cmdline(toks)})", "service", host=host)]
+        return []
+    if name == "sort" and any(
+        t.startswith("--output") or (t.startswith("-") and not t.startswith("--") and "o" in t)
+        for t in toks[1:]
+    ):
         return [_Step(f"{at}{_cmdline(toks)} を実行する (結果をファイルに書く)", "file", host=host)]
     if name == "uniq" and len([t for t in toks[1:] if not t.startswith("-")]) >= 2:
         return [_Step(f"{at}{_cmdline(toks)} を実行する (結果をファイルに書く)", "file", host=host)]
-    if name == "awk" and any(
-        re.search(r">|\bsystem\b|\||getline|fflush", t) for t in toks[1:] if not t.startswith("-")
+    if name == "awk" and (
+        any(t == "-f" or t.startswith(("-i", "--file", "--include")) for t in toks[1:])
+        or any(
+            re.search(r">|\bsystem\b|\||getline|fflush", t)
+            for t in toks[1:]
+            if not t.startswith("-")
+        )
     ):
         return [_Step(f"{at}{_cmdline(toks)} を実行する", "unknown", host=host)]
     if name in _PLAIN_READERS:
@@ -1261,10 +1370,15 @@ def _reader_files(name: str, toks: list[str]) -> list[str]:
     files: list[str] = []
     skip = False
     pattern_seen = name not in {"grep", "zgrep"}
+    takes_value = (
+        {"-e", "-f", "-m", "-A", "-B", "-C"}
+        if name in {"grep", "zgrep"}
+        else {"-n", "-c", "--lines", "--bytes"}
+    )
     for t in toks[1:]:
         if skip:
             skip = False
-        elif t in {"-n", "-c", "-e", "-f", "-m", "-A", "-B", "-C", "--lines", "--bytes"}:
+        elif t in takes_value:
             skip = True
         elif t.startswith("-"):
             pass
@@ -1323,14 +1437,14 @@ _NET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|\b(?:nginx\s+-s|crontab|kill|pkill|killall|reboot|shutdown|poweroff|halt)\b"
         ),
     ),
-    ("publish", re.compile(r"\bgit\s+push\b|\bgh\s+pr\s+merge\b")),
+    ("publish", re.compile(r"\bgit\b[^\n;|&]*\bpush\b|\bgh\s+pr\s+merge\b")),
     (
         "file",
         # A shell redirect needs a space before ">" so SQL comparisons (n>100)
         # and PHP arrows (->, =>) do not count.
         re.compile(
             # Plain /tmp/ files are scratch; /tmp/.. is not.
-            r"\b(?:rm|rmdir|unlink|shred|truncate|dd)\s+(?:-\S+\s+)*(?!/tmp/(?!\S*\.\.))[/~.\w$]"
+            r"\b(?:rm|rmdir|unlink|shred|truncate|dd)\s+(?:-\S+\s+)*(?!/tmp/(?!\S*\.\.))[/~.\w$\"']"
             r"|\bsed\s+(?:\S+\s+)*-i|\s(?:\d|&)?>>?\s*(?!/dev/(?:null|stdout|stderr|fd/)|/tmp/(?!\S*\.\.))[/~.$]"
             r"|\bfind\b[^\n]*\s-(?:delete|exec|fprint)|INTO\s+(?:OUTFILE|DUMPFILE)\b"
             r"|\bfopen\s*\([^)]*['\"][wax]"

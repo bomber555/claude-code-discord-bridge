@@ -322,7 +322,7 @@ class TestNeverLighterRound2:
         c = self.card("base64 -d <<< SGVsbG8\nrm -rf /var/www/data")
         assert any("`/var/www/data` を消す" in s for s in c.steps)
 
-    def test_net_counts_occurrences_not_kinds(self) -> None:
+    def test_command_substitution_is_flagged(self) -> None:
         c = self.card("rm /var/tmp/a; echo $(rm -rf /var/www/data)")
         assert c.title == "ファイルを変える許可をください"
         assert any("コマンドの中のコマンド" in s for s in c.steps)
@@ -734,6 +734,109 @@ class TestNeverLighterRound5:
         c = self.card("x=$(rm -rf /var/www/data)")
         assert c.title == "ファイルを変える許可をください"
         assert any(s.startswith("自動で読めない部分にファイルの変更") for s in c.steps)
+
+
+class TestNeverLighterRound6:
+    """Cases from the sixth W review."""
+
+    @staticmethod
+    def card(command: str):
+        return build_card("Bash", {"command": command})
+
+    def test_sql_file_fed_to_mysql(self) -> None:
+        c = self.card("ssh prod-kls 'mysql kls < /tmp/fix.sql'")
+        assert c.title == "本番 DB の変更の許可をください"
+        assert "`/tmp/fix.sql`" in c.steps[0]
+
+    def test_script_fed_to_bash(self) -> None:
+        c = self.card("ssh prod-kls bash < deploy.sh")
+        assert "`deploy.sh`" in c.steps[0]
+
+    def test_heredoc_sql_starting_with_a_comment_or_begin(self) -> None:
+        c = self.card(
+            "mysql kls <<'SQL'\n-- fix\nBEGIN;\n"
+            + DB_SET
+            + " users SET a=1 WHERE id=1;\nCOMMIT;\nSQL"
+        )
+        assert c.title == "DB の変更の許可をください"
+        assert any("`users`" in s for s in c.steps)
+
+    def test_update_join_is_a_change(self) -> None:
+        c = self.card("mysql -e '" + DB_SET + " a JOIN b ON a.id=b.id SET a.x=1'")
+        assert c.title == "DB の変更の許可をください"
+
+    def test_for_loop_delete(self) -> None:
+        c = self.card('for f in /var/www/*.bak; do rm -f "$f"; done')
+        assert c.title == "ファイルを変える許可をください"
+
+    def test_xargs_delete(self) -> None:
+        c = self.card("find /var/www -name '*.bak' | xargs rm -f")
+        assert c.title == "ファイルを変える許可をください"
+
+    @pytest.mark.parametrize("flag", ["-Ei", "-ri", "-i.bak"])
+    def test_sed_in_place_variants(self, flag: str) -> None:
+        assert (
+            self.card(f"sed {flag} 's/a/b/' /etc/x.conf").title == "ファイルを変える許可をください"
+        )
+
+    def test_git_dash_c_push(self) -> None:
+        assert (
+            self.card("git -C /srv/app push origin main").title == "GitHub への反映の許可をください"
+        )
+
+    def test_mysql_host_without_space(self) -> None:
+        assert "kls-prod-rds" in self.card("mysql -hkls-prod-rds kls -e 'SELECT 1 FROM t'").steps[0]
+
+    def test_grep_line_numbers_keep_every_file(self) -> None:
+        c = self.card("grep -n x /var/www/.env /var/log/a.log")
+        assert c.title == "情報を読む許可をください"
+        assert ".env" in c.steps[0]
+
+    def test_systemctl_status_with_display_flags(self) -> None:
+        assert self.card("systemctl status nginx --no-pager").title == "情報を読む許可をください"
+
+    def test_php_try_catch_is_still_a_read(self) -> None:
+        c = self.card(
+            "cat > /tmp/a.php <<'P'\n<?php try { $pdo->query('SELECT 1 FROM t'); }"
+            " catch (PDOException $e) { echo $e; }\nP\nphp /tmp/a.php"
+        )
+        assert c.title == "DB の読み取りの許可をください"
+
+    def test_mysql_combined_e_flag(self) -> None:
+        assert self.card("mysql -Ne 'SELECT 1 FROM t'").title == "DB の読み取りの許可をください"
+
+    def test_sort_combined_output_flag(self) -> None:
+        c = self.card("ssh prod-kls 'sort -uo /etc/nginx/allow.conf /tmp/new'")
+        assert c.title == "本番のファイルを変える許可をください"
+
+    def test_awk_program_file(self) -> None:
+        c = self.card("awk -f /tmp/cleanup.awk /var/log/nginx/access.log")
+        assert c.title == "コマンドを実行する許可をください"
+
+    def test_setting_the_clock(self) -> None:
+        c = self.card(
+            "ssh prod-kls 'sudo date -s \"2026-12-09 12:00:00\"; tail /var/log/nginx/error.log'"
+        )
+        assert c.title == "本番のサービスを操作する許可をください"
+
+    def test_rsync_pull_with_delete(self) -> None:
+        c = self.card("rsync -a --delete prod-kls:/var/cache/app/ /tmp/cache/")
+        assert c.title == "本番のファイルを変える許可をください"
+
+    def test_where_prefixed_column_is_not_a_where(self) -> None:
+        sql = DB_SET + " users SET where_flag=1"
+        assert "全行" in self.card(f"mysql -e '{sql}'").steps[0]
+
+    def test_alter_shows_the_statement(self) -> None:
+        c = self.card("mysql -e 'ALTER TABLE users DROP COLUMN email'")
+        assert "DROP COLUMN email" in c.steps[0]
+
+    def test_global_variable_is_not_neutral(self) -> None:
+        assert self.card("mysql -e 'SET @@GLOBAL.x=1'").title == "DB の変更の許可をください"
+
+    def test_secret_assignment_with_shell_chars_is_masked_whole(self) -> None:
+        c = self.card("export DB_PASSWORD='Ab,cd(ef-hunter2' && php artisan x")
+        assert "hunter2" not in "".join(c.steps)
 
 
 class TestScriptIsBehindAButton:
