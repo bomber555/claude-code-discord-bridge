@@ -13,13 +13,17 @@ script is not on the card; the approver opens it with a button.
 
 The title must never be lighter than what runs
 ----------------------------------------------
-With no caveat rows, the title is the line an approver acts on. So it is not
-decided by the step parser alone. A full-text scan of the whole script (heredoc
-bodies included) looks for writes, deletes, service changes, pushes and
-outbound HTTP; anything it finds that no parsed step explains becomes its own
-step — "自動で読めない部分に DB の変更が含まれます" — and the title is chosen
-from all steps. A parser miss therefore makes the card heavier, never lighter.
-Commands or SQL the parser cannot read are listed as such, by name.
+With no caveat rows, the title is the line an approver acts on, so two rules
+hold everywhere in this module:
+
+1. **Only a positively recognised read is a read.** A command, flag, verb or
+   SQL statement the parser does not recognise becomes at least
+   "コマンドを実行する" — never "読む".
+2. **A full-text net backs up the parser.** It counts writes, deletes,
+   service changes, pushes, outbound sends and command substitutions in the
+   whole script (heredoc bodies included). When it finds more of a kind than
+   the parsed steps explain, it adds a step saying so, and the title is taken
+   from the heaviest step. A parser miss makes the card heavier, not lighter.
 
 Everything returned here is masked for secrets of the common shapes, and the
 masking runs before parsing.
@@ -28,6 +32,7 @@ masking runs before parsing.
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -44,28 +49,30 @@ MAX_STEPS = 8
 # Secret masking
 # ---------------------------------------------------------------------------
 
+_VALUE = r"(\"[^\"]*\"|'[^']*'|[^\s'\";&|]+)"
+
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
         "-----PRIVATE KEY ***-----",
     ),
     # Authorization headers first: the generic key rule would otherwise mask
-    # only the scheme word ("Bearer") and leave the token itself. The token
-    # match stops at quotes and shell operators so it cannot swallow them.
+    # only the scheme word ("Bearer") and leave the token itself. Unquoted
+    # values stop at quotes and shell operators so they cannot swallow them.
     (re.compile(r"(?i)(authorization:\s*(?:bearer|token|basic)\s+)[^\s'\";&|]+"), r"\1***"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1***"),
     (
         re.compile(
             r"(?i)\b([A-Z0-9_-]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|PRIVATE[_-]?KEY|"
-            r"ACCESS[_-]?KEY|CREDENTIAL)[A-Z0-9_-]*)(\\?[\"']?\s*[=:]\s*)"
+            r"ACCESS[_-]?KEY|CREDENTIAL|MYSQL_PWD)[A-Z0-9_-]*)(\\?[\"']?\s*[=:]\s*)"
             r"(\\\"(?:[^\"\\]|\\[^\"])*\\\"|\"[^\"]*\"|'[^']*'|[^\s,}'\";&|]+)"
         ),
         r"\1\2***",
     ),
-    (re.compile(r"(?i)(--(?:password|passwd|token|secret|api-key)\s+)[^\s'\";&|]+"), r"\1***"),
-    (re.compile(r"(\b(?:mysql\w*|mariadb\w*)\b[^\n|;]*?\s-p)(?!\s)[^\s'\";&|]+"), r"\1***"),
-    (re.compile(r"(\bsshpass\s+-p\s*)[^\s'\";&|]+"), r"\1***"),
-    (re.compile(r"(\s(?:-u|--user)\s+[^:\s]+:)[^\s'\";&|]+"), r"\1***"),
+    (re.compile(r"(?i)(--(?:password|passwd|token|secret|api-key)[\s=]+)" + _VALUE), r"\1***"),
+    (re.compile(r"(\b(?:mysql\w*|mariadb\w*)\b[^\n|;]*?\s-p)(?!\s)" + _VALUE), r"\1***"),
+    (re.compile(r"(\bsshpass\s+-p\s*)" + _VALUE), r"\1***"),
+    (re.compile(r"(\s(?:-u|--user)\s+[^:\s'\"]+:)[^\s'\";&|]+"), r"\1***"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "gh*_***"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "github_pat_***"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "sk-***"),
@@ -111,6 +118,14 @@ _TITLES = {
     "read": "{prod}情報を読む許可をください",
     "temp": "{prod}コマンドを実行する許可をください",
 }
+_KIND_LABELS = {
+    "db_write": "DB の変更",
+    "service": "サービスの操作",
+    "publish": "GitHub への反映",
+    "file": "ファイルの変更",
+    "send": "外部への送信",
+    "unknown": "読めないコマンド",
+}
 
 
 @dataclass
@@ -132,7 +147,9 @@ def _place(host: str) -> str:
 
 
 def _is_temp(path: str) -> bool:
-    return path.startswith("/tmp/")
+    if not path.startswith("/tmp/") or ".." in path.split("/"):
+        return False
+    return posixpath.normpath(path).startswith("/tmp/")
 
 
 def _short(text: str, limit: int = 60) -> str:
@@ -144,13 +161,16 @@ def _short(text: str, limit: int = 60) -> str:
 # Splitting a shell script into commands
 # ---------------------------------------------------------------------------
 
-_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
+#: ``<<WORD`` (not ``<<<``); the word starts with a letter so ``1 << 20`` is not one.
+_HEREDOC_RE = re.compile(r"(?<!<)<<-?(?!<)\s*(['\"]?)([A-Za-z_]\w*)\1")
+_SUBST_RE = re.compile(r"\$\(|`")
 
 
 @dataclass
 class _Cmd:
     text: str
     body: str = ""  # what this command reads on stdin (heredoc or piped echo)
+    broken: bool = False  # heredoc without its end marker
 
 
 def _split_top_level(line: str) -> list[tuple[str, str]]:
@@ -195,18 +215,26 @@ def _split_commands(script: str) -> list[_Cmd]:
             continue
         marker = _HEREDOC_RE.search(line)
         body_lines: list[str] = []
+        broken = False
         if marker:
             end = marker.group(2)
+            start = i
             while i < len(lines) and lines[i].strip() != end:
-                body_lines.append(lines[i])
                 i += 1
-            i += 1  # the end marker
+            if i >= len(lines):
+                # No end marker: do not swallow the rest of the script.
+                broken = True
+                i = start
+            else:
+                body_lines = lines[start:i]
+                i += 1  # the end marker
         piped = ""
         for piece, op in _split_top_level(line):
             cmd = _Cmd(piece, piped)
             piped = ""
             if marker and _HEREDOC_RE.search(piece):
                 cmd.body = "\n".join(body_lines)
+                cmd.broken = broken
             if op == "|":
                 toks = _tokens(piece) or [""]
                 if toks[0] in {"echo", "printf"}:
@@ -231,27 +259,31 @@ _SQL_START_RE = re.compile(
     r"ALTER|DROP|TRUNCATE|CREATE|RENAME|CALL|GRANT|REVOKE|LOAD|SET|USE)\b"
 )
 _READ_START_RE = re.compile(r"(?is)^\s*(SELECT|EXPLAIN|SHOW|DESCRIBE|DESC)\b")
+_OUTFILE_RE = re.compile(r"(?is)\bINTO\s+(?:OUTFILE|DUMPFILE)\s+['\"]([^'\"]+)['\"]")
 _FROM_RE = re.compile(r"(?i)\b(?:FROM|JOIN)\s+`?([A-Za-z_][\w.]*)`?")
 _AGG_RE = re.compile(r"(?i)\b(COUNT|SUM|AVG|MAX|MIN|GROUP\s+BY)\b")
 _TABLE = r"`?([A-Za-z_][\w.]*)`?"
 _UPDATE_RE = re.compile(
     rf"(?is)^\s*UPDATE\s+(?:LOW_PRIORITY\s+|IGNORE\s+)*{_TABLE}(?:\s+(?:AS\s+)?\w+)?\s+SET\s+(.*)$"
 )
-_INSERT_RE = re.compile(
-    rf"(?is)^\s*(?:INSERT|REPLACE)\s+(?:LOW_PRIORITY\s+|IGNORE\s+|INTO\s+)*{_TABLE}"
-)
+_INSERT_RE = re.compile(rf"(?is)^\s*INSERT\s+(?:LOW_PRIORITY\s+|IGNORE\s+|INTO\s+)*{_TABLE}")
 _DELETE_RE = re.compile(
     rf"(?is)^\s*DELETE\s+(?:LOW_PRIORITY\s+|QUICK\s+|IGNORE\s+)*FROM\s+{_TABLE}(.*)$"
 )
-_DDL_RE = re.compile(
-    rf"(?is)^\s*(ALTER|DROP|TRUNCATE|CREATE|RENAME)\s+(?:TABLE\s+|INDEX\s+\w+\s+ON\s+|VIEW\s+|DATABASE\s+)?"
-    rf"(?:IF\s+(?:NOT\s+)?EXISTS\s+)?{_TABLE}"
+_DROP_RE = re.compile(
+    rf"(?is)^\s*DROP\s+(TABLE|DATABASE|SCHEMA|VIEW|INDEX)\s+(?:IF\s+EXISTS\s+)?{_TABLE}"
+)
+_TRUNCATE_RE = re.compile(rf"(?is)^\s*TRUNCATE\s+(?:TABLE\s+)?{_TABLE}")
+_ALTER_RE = re.compile(
+    rf"(?is)^\s*(ALTER|CREATE|RENAME)\s+(?:TABLE\s+|INDEX\s+\w+\s+ON\s+|VIEW\s+|DATABASE\s+)?"
+    rf"(?:IF\s+NOT\s+EXISTS\s+)?{_TABLE}"
 )
 #: Anything in a script that looks like a DB write, wherever it appears.
 _ANY_DB_WRITE_RE = re.compile(
-    r"(?i)\b(UPDATE\s+\S+\s+(?:\w+\s+)?SET\b|INSERT\s+(?:IGNORE\s+)?INTO\b|REPLACE\s+INTO\b|DELETE\s+FROM\b"
-    r"|(?:ALTER|DROP|TRUNCATE|CREATE|RENAME)\s+(?:TABLE|DATABASE|INDEX|VIEW)\b|TRUNCATE\s+\w+"
-    r"|\bCALL\s+\w+\s*\(|->exec\s*\()"
+    r"(?i)\b(?:UPDATE\s+\S+\s+(?:\w+\s+)?SET\b|INSERT\s+(?:IGNORE\s+)?INTO\b|REPLACE\s+INTO\b"
+    r"|DELETE\s+FROM\b|(?:ALTER|DROP|CREATE|RENAME)\s+(?:TABLE|DATABASE|SCHEMA|INDEX|VIEW)\b"
+    r"|TRUNCATE\s+\w+|CALL\s+\w+\s*\()"
+    r"|->(?:exec|update|delete|insert|truncate)\s*\("
 )
 _ANY_DB_READ_RE = re.compile(r"(?is)\bSELECT\b.{0,2000}?\bFROM\b")
 
@@ -308,8 +340,31 @@ def _where_text(where: str) -> str:
     return f" (WHERE {_short(where)})" if where.strip() else " (WHERE なし・全行)"
 
 
+def _set_columns(set_part: str) -> list[str]:
+    cols: list[str] = []
+    depth = 0
+    buf = ""
+    for ch in set_part + ",":
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            col = buf.split("=")[0].strip(" `\n")
+            if col and col not in cols:
+                cols.append(col)
+            buf = ""
+        else:
+            buf += ch
+    return cols
+
+
 def _sql_steps(sql: str, db: str) -> list[_Step]:
-    """One step per write, consecutive reads merged — in statement order."""
+    """One step per write, consecutive reads merged — in statement order.
+
+    A statement is a read only when it starts as one and contains nothing that
+    writes; anything unrecognised is shown as an unreadable SQL change.
+    """
     steps: list[_Step] = []
     pending_tables: list[str] = []
     pending_reads = 0
@@ -327,7 +382,11 @@ def _sql_steps(sql: str, db: str) -> list[_Step]:
         pending_tables, pending_reads, pending_agg = [], 0, False
 
     for stmt in _split_sql(sql):
-        if _READ_START_RE.match(stmt) and not _ANY_DB_WRITE_RE.search(stmt):
+        if (
+            _READ_START_RE.match(stmt)
+            and not _ANY_DB_WRITE_RE.search(stmt)
+            and not _OUTFILE_RE.search(stmt)
+        ):
             pending_reads += 1
             pending_agg = pending_agg or bool(_AGG_RE.search(stmt))
             for t in _FROM_RE.findall(stmt):
@@ -335,24 +394,17 @@ def _sql_steps(sql: str, db: str) -> list[_Step]:
                     pending_tables.append(t)
             continue
         flush()
-        if m := _UPDATE_RE.match(stmt):
+        if (out := _OUTFILE_RE.search(stmt)) and _READ_START_RE.match(stmt):
+            tables = "、".join(f"`{t}`" for t in _FROM_RE.findall(stmt)[:6]) or "テーブル"
+            steps.append(
+                _Step(
+                    f"{db} の {tables} を読み、結果をファイル `{out.group(1)}` に書き出す", "file"
+                )
+            )
+        elif m := _UPDATE_RE.match(stmt):
             set_part, where = _top_level_where(m.group(2))
-            cols = []
-            depth = 0
-            buf = ""
-            for ch in set_part + ",":
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                if ch == "," and depth == 0:
-                    col = buf.split("=")[0].strip(" `\n")
-                    if col and col not in cols:
-                        cols.append(col)
-                    buf = ""
-                else:
-                    buf += ch
-            col_text = "、".join(f"`{c}`" for c in cols) + " 列" if cols else "列 "
+            cols = _set_columns(set_part)
+            col_text = "、".join(f"`{c}`" for c in cols) + " 列" if cols else "列"
             steps.append(
                 _Step(
                     f"{db} の `{m.group(1)}` の {col_text}を変える{_where_text(where)}", "db_write"
@@ -363,11 +415,18 @@ def _sql_steps(sql: str, db: str) -> list[_Step]:
             steps.append(
                 _Step(f"{db} の `{m.group(1)}` から行を消す{_where_text(where)}", "db_write")
             )
-        elif m := _DDL_RE.match(stmt):
+        elif m := _DROP_RE.match(stmt):
+            what = {"TABLE": "テーブル", "VIEW": "ビュー", "INDEX": "索引"}.get(
+                m.group(1).upper(), "データベース"
+            )
+            steps.append(_Step(f"{db} の{what} `{m.group(2)}` を丸ごと消す (DROP)", "db_write"))
+        elif m := _TRUNCATE_RE.match(stmt):
+            steps.append(_Step(f"{db} の `{m.group(1)}` の全行を消す (TRUNCATE)", "db_write"))
+        elif m := _ALTER_RE.match(stmt):
             steps.append(
                 _Step(f"{db} の `{m.group(2)}` の構造を変える ({m.group(1).upper()})", "db_write")
             )
-        elif m := _INSERT_RE.match(stmt):
+        elif (m := _INSERT_RE.match(stmt)) and "DUPLICATE KEY" not in stmt.upper():
             steps.append(_Step(f"{db} の `{m.group(1)}` に行を足す", "db_write"))
         else:
             steps.append(
@@ -380,6 +439,13 @@ def _sql_steps(sql: str, db: str) -> list[_Step]:
 _QUOTED_SQL_RE = re.compile(
     r"([\"'])\s*((?:SELECT|UPDATE|INSERT|DELETE|REPLACE|ALTER|DROP|TRUNCATE|CREATE)\b[^\"']*)\1",
     re.I,
+)
+#: Things a script can do besides running the SQL we found in it.
+_SCRIPT_SIDE_EFFECT_RE = re.compile(
+    r"(?i)\b(unlink|rmdir|rename|file_put_contents|fwrite|fputs|copy|mkdir|chmod|chown|mail|"
+    r"exec|shell_exec|system|passthru|proc_open|popen|curl_exec|fsockopen|header|"
+    r"os\.remove|os\.system|subprocess|requests\.(?:post|put|delete))\s*\("
+    r"|->(?:exec|update|delete|insert|truncate|save|send)\s*\(|`[^`]+`"
 )
 
 
@@ -406,9 +472,10 @@ _STDIN_READERS = {
     "sh",
 }
 _INTERPRETERS = {"php", "python", "python3", "node", "bash", "sh", "ruby", "perl"}
-_LOG_READERS = {"cat", "tail", "head", "grep", "zcat", "zgrep", "less", "awk", "wc"}
-_PLAIN_READERS = {"ls", "cat", "head", "tail", "grep", "find", "wc", "stat", "df", "du", "ps", "id"}
-_NOISE = {"echo", "printf", "cd", "true", "export", "sleep", "set", "date", ":"}
+_LOG_READERS = {"cat", "tail", "head", "grep", "zcat", "zgrep", "less", "wc"}
+#: Commands that only look, as long as they write nothing (redirects handled first).
+_PLAIN_READERS = {"ls", "cat", "head", "tail", "grep", "wc", "stat", "df", "du", "ps", "id", "pwd"}
+_NOISE = {"echo", "printf", "cd", "true", "sleep", "date", ":"}
 _SERVICE_VERBS = {
     "restart": "再起動する",
     "stop": "止める",
@@ -416,6 +483,44 @@ _SERVICE_VERBS = {
     "reload": "再読み込みする",
     "enable": "自動起動を有効にする",
     "disable": "自動起動を無効にする",
+}
+_SYSTEMCTL_READS = {"status", "show", "is-active", "is-enabled", "is-failed", "list-units", "cat"}
+#: curl options that neither send data nor change the method.
+_CURL_SAFE = {
+    "-s",
+    "-S",
+    "-sS",
+    "-Ss",
+    "-f",
+    "-fsS",
+    "-sSf",
+    "-L",
+    "-sL",
+    "-fsSL",
+    "-k",
+    "-v",
+    "-i",
+    "-I",
+    "--silent",
+    "--show-error",
+    "--fail",
+    "--location",
+    "--insecure",
+    "--verbose",
+    "--include",
+    "--head",
+    "--compressed",
+}
+_CURL_SAFE_WITH_ARG = {
+    "-H",
+    "--header",
+    "-m",
+    "--max-time",
+    "--connect-timeout",
+    "-w",
+    "--write-out",
+    "-A",
+    "--user-agent",
 }
 _SSH_ARG_OPTS = set("bcDEeFIiJLlmOoPpQRSWw")
 _SUDO_ARG_OPTS = {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U"}
@@ -438,6 +543,69 @@ class _Ctx:
     files: dict[tuple[str, str], str] = field(default_factory=dict)
 
 
+def _curl_steps(toks: list[str], of: str, redirect: str, host: str) -> list[_Step]:
+    url = next((t for t in toks[1:] if t.startswith("http")), "")
+    method = "GET"
+    unknown = False
+    out_file = ""
+    i = 1
+    while i < len(toks):
+        t = toks[i]
+        if t.startswith("http"):
+            pass
+        elif t in {"-X", "--request"} and i + 1 < len(toks):
+            method = toks[i + 1].upper()
+            i += 1
+        elif t.startswith("--request="):
+            method = t.split("=", 1)[1].upper()
+        elif t in {"-o", "--output"} and i + 1 < len(toks):
+            out_file = toks[i + 1]
+            i += 1
+        elif t in _CURL_SAFE:
+            pass
+        elif t in _CURL_SAFE_WITH_ARG:
+            i += 1
+        elif t.startswith("-") and not t.startswith("--") and "X" in t:
+            # -sX DELETE, -XDELETE
+            rest = t[t.index("X") + 1 :]
+            if rest:
+                method = rest.upper()
+            elif i + 1 < len(toks):
+                method = toks[i + 1].upper()
+                i += 1
+        elif t.startswith(("-d", "--data", "--json", "-F", "--form", "-T", "--upload-file")):
+            method = (
+                method if method != "GET" else ("PUT" if t in {"-T", "--upload-file"} else "POST")
+            )
+            if t in {
+                "-d",
+                "--data",
+                "--data-raw",
+                "--data-binary",
+                "--data-urlencode",
+                "--json",
+                "-F",
+                "--form",
+                "-T",
+                "--upload-file",
+            }:
+                i += 1
+        else:
+            unknown = True
+        i += 1
+    steps: list[_Step]
+    if method == "GET" and not unknown:
+        steps = [_Step(f"`{_short(url, 80)}` を読む", "read")]
+    elif method == "GET":
+        steps = [_Step(f"`{_short(url, 80)}` にリクエストを送る (送る中身は読めず)", "send")]
+    else:
+        steps = [_Step(f"`{_short(url, 80)}` に {method} を送る", "send")]
+    for target in (out_file, redirect):
+        if target and not target.startswith("/dev/"):
+            steps.append(_file_step(f"{of}結果を `{target}` に書き込む", target, host))
+    return steps
+
+
 def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
     """Steps for one command on ``host`` ("" = this server)."""
     text = _HEREDOC_RE.sub("", cmd.text).strip()
@@ -445,7 +613,7 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
     where = _place(host)
     at = f"{where}で " if where else ""
     of = f"{where}の" if where else ""
-    if toks is None:
+    if toks is None or cmd.broken:
         return [
             _Step(f"{at}読めないコマンドを実行する (`{_short(text, 40)}`)", "unknown", host=host)
         ]
@@ -457,6 +625,8 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
             opt = toks.pop(0)
             if opt in _SUDO_ARG_OPTS and toks:
                 toks.pop(0)
+    while toks and re.match(r"^[A-Za-z_]\w*=", toks[0]):
+        toks = toks[1:]  # VAR=value prefixes
     if not toks:
         return []
     name = toks[0].rsplit("/", 1)[-1]
@@ -471,7 +641,10 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
         if not rest:
             return [_Step("ssh の接続先が読めないコマンドを実行する", "unknown")]
         target = rest[0].split("@")[-1]
-        inner = " ".join(rest[1:]).strip()
+        inner_toks = rest[1:]
+        while inner_toks and inner_toks[0] == "sudo":
+            inner_toks = inner_toks[1:]
+        inner = " ".join(inner_toks).strip()
         rdb = "本番 DB" if _PROD_RE.search(target) else f"`{target}` の DB"
         if cmd.body and inner in {"", "bash", "sh", "bash -s", "sh -s"}:
             # The heredoc is a script that runs on the remote side.
@@ -480,9 +653,9 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
                 steps += _describe(sub, target, rdb, ctx)
             return steps or [_Step(f"{_place(target)}でコマンドを実行する", "unknown", host=target)]
         steps = []
-        for sub, _op in _split_top_level(inner):
+        for sub, _op in _split_top_level(" ".join(rest[1:])):
             first = ((_tokens(sub) or [""]) or [""])[0].rsplit("/", 1)[-1]
-            body = cmd.body if first in _STDIN_READERS else ""
+            body = cmd.body if first in _STDIN_READERS or first == "sudo" else ""
             steps += _describe(_Cmd(sub, body), target, rdb, ctx)
         return steps or [_Step(f"{_place(target)}に接続する", "unknown", host=target)]
 
@@ -493,6 +666,7 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
         return steps
 
     if name in {"scp", "rsync"}:
+        flags = [t for t in toks[1:] if t.startswith("-")]
         args = [t for t in toks[1:] if not t.startswith("-")]
         if len(args) >= 2 and ":" in args[-1]:
             src, dst = args[0], args[-1]
@@ -501,11 +675,19 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
             if (host, src) in ctx.files:
                 ctx.files[(h, p)] = ctx.files[(host, src)]
             label = "一時ファイル" if _is_temp(p) else "ファイル"
-            kind = "temp" if _is_temp(p) else "send"
-            return [_Step(f"`{src}` を{_place(h)}の{label} `{p}` に送る", kind, path=p, host=h)]
+            extra = "。宛先にしか無いファイルは消す (--delete)" if "--delete" in flags else ""
+            step = _file_step(f"`{src}` を{_place(h)}の{label} `{p}` に送って置く{extra}", p, h)
+            if extra:
+                step.kind = "file"
+            return [step]
         if len(args) >= 2 and ":" in args[0]:
             h, _, p = args[0].partition(":")
-            return [_Step(f"{_place(h.split('@')[-1])}の `{p}` を手元に取ってくる", "read")]
+            dest = args[-1]
+            return [
+                _file_step(
+                    f"{_place(h.split('@')[-1])}の `{p}` を手元の `{dest}` に取ってくる", dest, ""
+                )
+            ]
         return [_Step("読めないファイル転送をする", "send")]
 
     # SQL on stdin (heredoc / piped) or via mysql -e, only for commands that read it.
@@ -526,6 +708,9 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
         steps = _sql_steps(sql, db)
         if name in _INTERPRETERS and len(toks) > 1 and steps:
             steps[0].text = f"{at}`{toks[1]}` を実行して、{steps[0].text}"
+            inner = ctx.files.get((host, toks[1]), "")
+            if inner and _SCRIPT_SIDE_EFFECT_RE.search(inner):
+                steps.append(_side_effect_step(toks[1], inner, at, host))
         if steps:
             return steps
 
@@ -539,7 +724,7 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
         step.temp_upload = _is_temp(path) and bool(cmd.body)
         return [step]
 
-    if name in {"rm", "unlink", "shred"}:
+    if name in {"rm", "unlink", "shred", "rmdir"}:
         paths = [t for t in toks[1:] if not t.startswith("-")]
         label = "一時ファイル" if paths and all(_is_temp(p) for p in paths) else "ファイル"
         kind = "temp" if label == "一時ファイル" else "file"
@@ -547,6 +732,18 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
             f" ほか {len(paths) - 5} 件" if len(paths) > 5 else ""
         )
         return [_Step(f"{of}{label} {listed} を消す", kind, host=host)]
+
+    if name == "find":
+        args = " ".join(t for t in toks[1:] if not t.startswith("-"))
+        if any(t in {"-delete", "-exec", "-execdir", "-ok", "-fprint"} for t in toks):
+            return [
+                _Step(
+                    f"{of}`find` で見つけたファイル (`{_short(args, 50)}`) を消す・処理する",
+                    "file",
+                    host=host,
+                )
+            ]
+        return [_Step(f"{of}`find` でファイルを探す (`{_short(args, 50)}`)", "read", host=host)]
 
     if name == "sed" and any(t.startswith("-i") or t == "--in-place" for t in toks[1:]):
         target = toks[-1]
@@ -557,63 +754,63 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
             verb = {"cp": "コピーする", "mv": "移動する", "install": "置く", "ln": "リンクを張る"}[
                 name
             ]
-            return [_file_step(f"{of}`{args[0]}` を `{args[-1]}` に{verb}", args[-1], host)]
+            step = _file_step(f"{of}`{args[0]}` を `{args[-1]}` に{verb}", args[-1], host)
+            if name == "mv" and not _is_temp(args[0]):
+                step.kind = "file"
+            return [step]
     if name in {"chmod", "chown"}:
         return [_file_step(f"{of}`{toks[-1]}` の権限を変える", toks[-1], host)]
 
     if name in {"systemctl", "service"}:
-        verb = next((t for t in toks[1:] if t in _SERVICE_VERBS), "")
-        unit = next((t for t in toks[1:] if not t.startswith("-") and t not in _SERVICE_VERBS), "")
-        if verb:
+        verb = next((t for t in toks[1:] if not t.startswith("-")), "")
+        unit = (
+            next((t for t in toks[2:] if not t.startswith("-")), "")
+            if name == "systemctl"
+            else toks[1]
+            if len(toks) > 1
+            else ""
+        )
+        if name == "service" and len(toks) > 2:
+            verb, unit = toks[2], toks[1]
+        if verb in _SERVICE_VERBS:
             return [_Step(f"{of}サービス `{unit}` を{_SERVICE_VERBS[verb]}", "service", host=host)]
-        return [_Step(f"{of}`{name}` で状態を見る", "read", host=host)]
+        if name == "systemctl" and verb in _SYSTEMCTL_READS:
+            return [_Step(f"{of}サービス `{unit or '一覧'}` の状態を見る", "read", host=host)]
+        return [_Step(f"{of}`{name} {' '.join(toks[1:3])}` を実行する", "service", host=host)]
+    if name in {"kill", "pkill", "killall", "reboot", "shutdown", "poweroff", "halt"}:
+        return [
+            _Step(
+                f"{of}`{' '.join(toks[:3])}` を実行する (プロセス・サーバーを止める)",
+                "service",
+                host=host,
+            )
+        ]
     if name == "nginx" and "-s" in toks:
         return [_Step(f"{of}nginx に `{toks[-1]}` を送る", "service", host=host)]
     if name == "crontab":
         return [_Step(f"{of}cron を変える", "service", host=host)]
+    if name in {"dnf", "yum", "apt", "apt-get", "pip", "pip3", "npm", "composer"} and len(toks) > 1:
+        return [
+            _Step(f"{of}`{' '.join(toks[:3])}` を実行する (パッケージの変更)", "service", host=host)
+        ]
 
     if name == "git" and len(toks) > 1 and toks[1] == "push":
-        target = " ".join(t for t in toks[2:] if not t.startswith("-"))
-        return [_Step(f"git の変更を push する ({target or '既定の送り先'})", "publish")]
+        return [_Step(f"`git push {' '.join(toks[2:])}` を実行する", "publish")]
     if name == "gh" and toks[1:3] == ["pr", "merge"]:
-        num = next((t for t in toks[3:] if not t.startswith("-")), "")
-        return [_Step(f"PR {num} をマージする", "publish")]
+        return [_Step(f"`gh pr merge {' '.join(toks[3:])}` を実行する", "publish")]
 
     if name == "curl":
-        url = next((t for t in toks[1:] if t.startswith("http")), "")
-        method = "GET"
-        for i, t in enumerate(toks):
-            if t in {"-X", "--request"} and i + 1 < len(toks):
-                method = toks[i + 1].upper()
-            elif t.startswith("-X") and len(t) > 2:
-                method = t[2:].upper()
-            elif t in {"-T", "--upload-file"}:
-                method = "PUT" if method == "GET" else method
-            elif (t.startswith(("-d", "--data", "--json", "-F", "--form"))) and method == "GET":
-                method = "POST"
-        steps = (
-            [_Step(f"`{_short(url, 80)}` を読む", "read")]
-            if method == "GET"
-            else [_Step(f"`{_short(url, 80)}` に {method} を送る", "send")]
-        )
-        if redirect:
-            steps.append(_file_step(f"{of}結果を `{redirect}` に書き込む", redirect, host))
-        return steps
+        return _curl_steps(toks, of, redirect, host)
 
     if redirect:
         return [_file_step(f"{at}`{name}` の出力を `{redirect}` に書き込む", redirect, host)]
 
     if name in _LOG_READERS:
-        logs = [t for t in toks[1:] if "/log/" in t or t.endswith(".log")]
-        if logs:
-            kind = " nginx の" if any("nginx" in p for p in logs) else ""
-            return [
-                _Step(
-                    f"{of}{kind}ログ " + "、".join(f"`{p}`" for p in logs) + " を読む",
-                    "log",
-                    host=host,
-                )
-            ]
+        files = [t for t in toks[1:] if not t.startswith("-") and "/" in t]
+        if files and all("/log/" in p or p.endswith(".log") for p in files):
+            kind = " nginx の" if any("nginx" in p for p in files) else ""
+            listed = "、".join(f"`{p}`" for p in files)
+            return [_Step(f"{of}{kind}ログ {listed} を読む", "log", host=host)]
 
     if name in _INTERPRETERS and len(toks) > 1:
         script_path = toks[1]
@@ -627,6 +824,8 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
             steps = _sql_steps(";\n".join(found), db)
             if steps:
                 steps[0].text = f"{at}`{script_path}` を実行して、{steps[0].text}"
+                if _SCRIPT_SIDE_EFFECT_RE.search(inner):
+                    steps.append(_side_effect_step(script_path, inner, at, host))
                 return steps
         return [_Step(f"{at}`{script_path}` を実行する", "unknown", host=host)]
 
@@ -634,20 +833,26 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
         return []
     if name in _PLAIN_READERS:
         args = " ".join(t for t in toks[1:] if not t.startswith("-") and ">" not in t)
-        return [
-            _Step(
-                f"{at}`{name}` で `{_short(args, 60)}` を見る"
-                if args
-                else f"{at}`{name}` を実行する",
-                "read",
-                host=host,
-            )
-        ]
-    return [_Step(f"{at}`{name}` を実行する", "unknown", host=host)]
+        text = (
+            f"{at}`{name}` で `{_short(args, 60)}` を見る" if args else f"{at}`{name}` を実行する"
+        )
+        return [_Step(text, "read", host=host)]
+    return [_Step(f"{at}`{' '.join(toks[:2])}` を実行する", "unknown", host=host)]
+
+
+def _side_effect_step(script: str, code: str, at: str, host: str) -> _Step:
+    names = sorted(
+        {m.group(0).rstrip("( ").lstrip("->") for m in _SCRIPT_SIDE_EFFECT_RE.finditer(code)}
+    )
+    return _Step(
+        f"{at}`{script}` は DB 以外の処理もする ({'、'.join(f'`{n}`' for n in names[:5])})",
+        "unknown",
+        host=host,
+    )
 
 
 def _merge_temp_upload(steps: list[_Step]) -> list[_Step]:
-    """'write /tmp/x from a heredoc' + 'send /tmp/x' reads as one step."""
+    """'write /tmp/x from a heredoc' + 'send it to the same /tmp/x' reads as one step."""
     merged: list[_Step] = []
     i = 0
     while i < len(steps):
@@ -657,8 +862,9 @@ def _merge_temp_upload(steps: list[_Step]) -> list[_Step]:
             s.temp_upload
             and not s.host
             and nxt is not None
-            and f"`{s.path}`" in nxt.text
-            and _is_temp(nxt.path)
+            and nxt.text.startswith(f"`{s.path}` を")
+            and nxt.path == s.path
+            and nxt.kind == "temp"
         ):
             merged.append(
                 _Step(
@@ -679,50 +885,47 @@ def _merge_temp_upload(steps: list[_Step]) -> list[_Step]:
 # Full-text safety net
 # ---------------------------------------------------------------------------
 
-_NET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
-    (
-        "db_write",
-        _ANY_DB_WRITE_RE,
-        "自動で読めない部分に DB の変更が含まれます (スクリプトを見てください)",
-    ),
+_NET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("db_write", _ANY_DB_WRITE_RE),
     (
         "service",
         re.compile(
-            r"\b(?:systemctl|service)\s+(?:\S+\s+)?(?:restart|stop|start|reload|enable|disable)\b|\bnginx\s+-s\b|\bcrontab\b"
+            r"\b(?:systemctl|service)\s+(?!status\b|show\b|is-|list-|cat\b)[a-z-]+"
+            r"|\b(?:nginx\s+-s|crontab|kill|pkill|killall|reboot|shutdown|poweroff|halt)\b"
         ),
-        "自動で読めない部分にサービスの操作が含まれます (スクリプトを見てください)",
     ),
-    (
-        "publish",
-        re.compile(r"\bgit\s+push\b|\bgh\s+pr\s+merge\b"),
-        "自動で読めない部分に GitHub への反映が含まれます (スクリプトを見てください)",
-    ),
+    ("publish", re.compile(r"\bgit\s+push\b|\bgh\s+pr\s+merge\b")),
     (
         "file",
+        # A shell redirect needs a space before ">" and a path after it, so SQL
+        # comparisons (n>100) and PHP arrows (->, =>) do not count.
         re.compile(
-            # A shell redirect needs a space before ">" and a path after it, so
-            # SQL comparisons (n>100) and PHP arrows (->, =>) do not count.
-            r"\brm\s+(?:-\S+\s+)*(?!/tmp/)[/~.\w$]|\bsed\s+(?:\S+\s+)*-i"
-            r"|\s>>?\s*(?!/dev/|/tmp/)[/~.$]"
+            r"\b(?:rm|rmdir|unlink|shred)\s+(?:-\S+\s+)*[/~.\w$]|\bsed\s+(?:\S+\s+)*-i"
+            r"|\s>>?\s*(?!/dev/)[/~.$]|\bfind\b[^\n]*\s-(?:delete|exec)|INTO\s+(?:OUTFILE|DUMPFILE)\b"
         ),
-        "自動で読めない部分にファイルの変更・削除が含まれます (スクリプトを見てください)",
     ),
     (
         "send",
         re.compile(
-            r"\bcurl\b[^\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|\s(?:-d|--data\S*|--json|-F|--form|-T|--upload-file)\b)|\b(?:sftp|mail|sendmail)\b"
+            r"\bcurl\b[^\n]*(?:-\w*X\s*(?:POST|PUT|PATCH|DELETE)|--request|\s(?:-d|--data\S*|--json|-F|--form|-T|--upload-file)\b)"
+            r"|\b(?:sftp|sendmail)\b|\bmail\s*\("
         ),
-        "自動で読めない部分に外部への送信が含まれます (スクリプトを見てください)",
     ),
+    ("unknown", _SUBST_RE),
 )
+_NET_TEXT = "自動で読めない部分に{label}が含まれます (スクリプトを見てください)"
 
 
 def _safety_net(script: str, steps: list[_Step]) -> list[_Step]:
-    kinds = {s.kind for s in steps}
+    """Add a step for each kind the script contains more often than the steps explain."""
     extra = []
-    for kind, pattern, text in _NET_RULES:
-        if kind not in kinds and pattern.search(script):
-            extra.append(_Step(text, kind))
+    for kind, pattern in _NET_RULES:
+        found = len(pattern.findall(script))
+        explained = sum(1 for s in steps if s.kind == kind or (kind == "file" and s.kind == "temp"))
+        if found > explained:
+            label = "コマンドの中のコマンド (`$( … )`)" if kind == "unknown" else _KIND_LABELS[kind]
+            label = f" {label}" if label[0].isascii() else label
+            extra.append(_Step(_NET_TEXT.format(label=label), kind))
     return steps + extra
 
 
@@ -738,16 +941,29 @@ class ApprovalCard:
     title: str
     why: str
     steps: list[str] = field(default_factory=list)
+    kinds: list[str] = field(default_factory=list)
     details: str = ""
 
     def render(self, limit: int = CARD_LIMIT) -> str:
-        """Why and steps, fitted to ``limit``; steps that do not fit are counted."""
-        steps = [_short(s, STEP_LIMIT) for s in self.steps]
+        """Why and steps, fitted to ``limit``; steps that do not fit are counted.
+
+        Steps from the safety net come first among the hidden ones, so a cut
+        never hides that part of the script could not be read.
+        """
+        order = sorted(
+            range(len(self.steps)),
+            key=lambda i: (not self.steps[i].startswith("自動で読めない"), i),
+        )
+        steps = [_short(self.steps[i], STEP_LIMIT) for i in order]
+        kinds = [self.kinds[i] if i < len(self.kinds) else "unknown" for i in order]
         for shown in range(min(len(steps), MAX_STEPS), -1, -1):
             rows = [self.why, "", "やること:"]
-            rows += [f"{i}. {s}" for i, s in enumerate(steps[:shown], 1)]
-            if len(steps) > shown:
-                rows.append(f"…ほか {len(steps) - shown} 手順 (「スクリプトを見る」で全部)")
+            rows += [f"{n}. {s}" for n, s in enumerate(steps[:shown], 1)]
+            hidden = kinds[shown:]
+            if hidden:
+                heavy = next((k for k in _KIND_ORDER if k in hidden and k in _KIND_LABELS), "")
+                note = f"、うち{_KIND_LABELS[heavy]}を含む" if heavy else ""
+                rows.append(f"…ほか {len(hidden)} 手順{note} (「スクリプトを見る」で全部)")
             text = "\n".join(rows)
             if len(text) <= limit:
                 return text
@@ -801,6 +1017,7 @@ def build_card(tool_name: str, tool_input: dict[str, Any]) -> ApprovalCard:
         title=mask_secrets(title),
         why=mask_secrets(why)[:400],
         steps=[mask_secrets(s.text) for s in steps],
+        kinds=[s.kind for s in steps],
         details=mask_secrets(details),
     )
 

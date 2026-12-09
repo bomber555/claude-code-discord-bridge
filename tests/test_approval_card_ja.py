@@ -24,6 +24,7 @@ from claude_code_core.types import PermissionRequest
 # Built from parts so tooling guards do not trip on the literal.
 DB_SET = "UP" + "DATE"
 DB_DEL = "DELETE" + " FROM"
+DB_DROP = "DR" + "OP TABLE"
 
 # Fictional stand-in for the #1396 request: upload a temporary PHP file to
 # production, run an aggregate SQL through it, delete it. Not runnable.
@@ -122,7 +123,7 @@ class TestCardSaysWhatAndWhy:
         card = build_card("Bash", {"command": "git push origin main && gh pr merge 42"})
 
         assert card.title == "GitHub への反映の許可をください"
-        assert card.steps == ["git の変更を push する (origin main)", "PR 42 をマージする"]
+        assert card.steps == ["`git push origin main` を実行する", "`gh pr merge 42` を実行する"]
 
     def test_noise_commands_are_not_steps(self) -> None:
         card = build_card("Bash", {"command": "cd /tmp && echo hi && ls -la 2>/dev/null"})
@@ -257,6 +258,129 @@ class TestNeverLighterThanWhatRuns:
         assert len(prompt.question) <= 4096
         assert "ほか 395 件" in prompt.question
         assert "サービス `nginx` を再起動する" in prompt.question
+
+
+class TestNeverLighterRound2:
+    """Cases from the second W review: unrecognised things must not read as reads."""
+
+    @staticmethod
+    def card(command: str):
+        return build_card("Bash", {"command": command})
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "systemctl kill nginx",
+            "systemctl poweroff",
+            "systemctl daemon-reload",
+            "reboot",
+            "kill 1234",
+        ],
+    )
+    def test_stopping_things_is_a_service_change(self, cmd: str) -> None:
+        assert self.card(cmd).title == "サービスを操作する許可をください"
+
+    def test_systemctl_status_is_a_read(self) -> None:
+        assert self.card("systemctl status nginx").title == "情報を読む許可をください"
+
+    @pytest.mark.parametrize(
+        "cmd", ["find /var/www/uploads -type f -delete", "find /var/www -exec rm -rf {} +"]
+    )
+    def test_find_that_deletes(self, cmd: str) -> None:
+        assert self.card(cmd).title == "ファイルを変える許可をください"
+
+    def test_curl_combined_flag_delete(self) -> None:
+        c = self.card("curl -sX DELETE https://api.invalid/accounts/42")
+        assert c.steps == ["`https://api.invalid/accounts/42` に DELETE を送る"]
+
+    def test_curl_unknown_flag_is_not_a_read(self) -> None:
+        c = self.card("curl --request=PATCH https://api.invalid/x")
+        assert c.title == "外部への送信の許可をください"
+        c = self.card("curl --some-new-flag https://api.invalid/x")
+        assert c.title == "外部への送信の許可をください"
+
+    def test_curl_output_file_is_a_write(self) -> None:
+        c = self.card("curl -s -o /etc/nginx/nginx.conf https://x.invalid/conf")
+        assert c.title == "ファイルを変える許可をください"
+
+    def test_force_push_flag_is_visible(self) -> None:
+        assert "--force" in self.card("git push --force origin main").steps[0]
+
+    def test_rsync_delete_is_said(self) -> None:
+        c = self.card("rsync -a --delete ./dist/ prod-kls:/var/www/html/")
+        assert "消す" in c.steps[0]
+        assert c.title == "本番のファイルを変える許可をください"
+
+    def test_heredoc_without_end_does_not_swallow_the_rest(self) -> None:
+        c = self.card("cat <<EOF\nhello\nrm -rf /var/www/data")
+        assert any("読めないコマンド" in s for s in c.steps)
+        assert any("`/var/www/data` を消す" in s for s in c.steps)
+
+    def test_here_string_is_not_a_heredoc(self) -> None:
+        c = self.card("base64 -d <<< SGVsbG8\nrm -rf /var/www/data")
+        assert any("`/var/www/data` を消す" in s for s in c.steps)
+
+    def test_net_counts_occurrences_not_kinds(self) -> None:
+        c = self.card("rm /var/tmp/a; echo $(rm -rf /var/www/data)")
+        assert any("自動で読めない部分にファイルの変更" in s for s in c.steps)
+
+    def test_net_alone_catches_a_hidden_db_write(self) -> None:
+        c = self.card('export X=$(mysql kls -e "' + DB_DEL + ' sessions")')
+        assert c.title == "DB の変更の許可をください"
+        assert any(s.startswith("自動で読めない部分に DB の変更") for s in c.steps)
+
+    def test_sudo_bash_heredoc_over_ssh_is_parsed(self) -> None:
+        c = self.card("ssh prod-kls sudo bash <<'EOF'\nsystemctl restart nginx\nEOF")
+        assert c.steps == ["本番サーバーのサービス `nginx` を再起動する"]
+
+    def test_drop_and_truncate_say_delete(self) -> None:
+        c = self.card("mysql -e '" + DB_DROP + " users; TRUNCATE sessions'")
+        assert c.steps == [
+            "DB のテーブル `users` を丸ごと消す (DROP)",
+            "DB の `sessions` の全行を消す (TRUNCATE)",
+        ]
+
+    def test_upsert_is_not_just_an_insert(self) -> None:
+        c = self.card("mysql -e 'INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY " + DB_SET + " a=1'")
+        assert "読めない SQL" in c.steps[0]
+
+    def test_move_out_of_web_root_to_tmp_is_a_change(self) -> None:
+        assert self.card("mv /var/www/data /tmp/x").title == "ファイルを変える許可をください"
+
+    def test_tmp_dotdot_is_not_temp(self) -> None:
+        c = self.card("rm -rf /tmp/../var/www/data")
+        assert c.title == "ファイルを変える許可をください"
+
+    def test_select_into_outfile_is_a_file_write(self) -> None:
+        c = self.card("mysql -e \"SELECT * FROM users INTO OUTFILE '/var/www/u.csv'\"")
+        assert c.title == "ファイルを変える許可をください"
+        assert "`/var/www/u.csv` に書き出す" in c.steps[0]
+
+    def test_log_read_with_other_files_is_not_a_log_read(self) -> None:
+        c = self.card("cat /var/log/nginx/error.log /etc/passwords")
+        assert c.title == "情報を読む許可をください"
+        assert "/etc/passwords" in c.steps[0]
+
+    def test_script_with_side_effects_is_flagged(self) -> None:
+        c = self.card(
+            "ssh prod-kls 'cat > /tmp/a.php' <<'P'\n"
+            "<?php $pdo->query('SELECT 1 FROM t'); unlink('/var/www/x');\nP\n"
+            "ssh prod-kls 'php /tmp/a.php'"
+        )
+        assert c.title == "本番のコマンドを実行する許可をください"
+        assert any("DB 以外の処理" in s and "unlink" in s for s in c.steps)
+
+    def test_hidden_steps_say_what_they_contain(self) -> None:
+        reads = " && ".join(f"ls /tmp/d{i}" for i in range(9))
+        body = approvals.permission_prompt(_request(reads + " && systemctl restart nginx")).question
+        assert "うちサービスの操作を含む" in body
+
+    @pytest.mark.parametrize(
+        "text", ["tool --token 'hunter2-example'", "MYSQL_PWD=hunter2-example mysql -e 'SELECT 1'"]
+    )
+    def test_more_secret_shapes(self, text: str) -> None:
+        prompt = approvals.permission_prompt(_request(text))
+        assert "hunter2-example" not in prompt.header + prompt.question + (prompt.details or "")
 
 
 class TestScriptIsBehindAButton:
