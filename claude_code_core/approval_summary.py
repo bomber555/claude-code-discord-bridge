@@ -136,6 +136,7 @@ class _Step:
     path: str = ""
     host: str = ""
     temp_upload: bool = False  # created by cat <<heredoc under /tmp
+    keep_memory: bool = False  # does not invalidate remembered file contents
 
 
 _PROD_RE = re.compile(r"(?i)prod")
@@ -154,7 +155,7 @@ def _is_temp(path: str) -> bool:
 
 
 def _short(text: str, limit: int = 60) -> str:
-    text = " ".join(text.split())
+    text = mask_secrets(" ".join(text.split()))
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
@@ -260,32 +261,99 @@ def _tokens(text: str) -> list[str] | None:
         return None
 
 
-_REDIRECT_TOKEN_RE = re.compile(r"^(?:\d|&)?>>?(.*)$")
+#: Redirect targets that write nowhere that matters.
+_HARMLESS_DEV = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/fd/")
 
 
-def _strip_redirects(toks: list[str]) -> tuple[list[str], list[str]]:
-    """Arguments without redirections, and the files written by ``>`` (not /dev/*)."""
-    args: list[str] = []
+def _harmless(target: str) -> bool:
+    return (
+        target in {"-", ""}
+        or target.startswith(_HARMLESS_DEV)
+        or bool(re.fullmatch(r"&?\d", target))
+    )
+
+
+def _scan_redirects(text: str) -> tuple[str, list[str]]:
+    """Remove unquoted ``>`` redirections; return the rest and the files written.
+
+    Quote-aware, so ``'SELECT ...'>/var/www/u.csv`` (no space) is a write and
+    ``'a > 5'`` inside quotes is not.
+    """
+    out: list[str] = []
     targets: list[str] = []
+    quote = ""
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "'\"":
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch == ">" and not (i + 1 < n and text[i + 1] == "("):
+            # "2>" / "&>": drop the fd prefix when it stands alone.
+            if out and out[-1] in "0123456789&" and (len(out) == 1 or out[-2] in " \t"):
+                out.pop()
+            j = i + 1
+            if j < n and text[j] == ">":
+                j += 1
+            if j < n and text[j] == "&":  # >&2 — duplicate a descriptor
+                j += 1
+                while j < n and text[j].isdigit():
+                    j += 1
+                out.append(" ")
+                i = j
+                continue
+            while j < n and text[j] in " \t":
+                j += 1
+            start = j
+            if j < n and text[j] in "'\"":
+                q = text[j]
+                j += 1
+                while j < n and text[j] != q:
+                    j += 1
+                target = text[start + 1 : j]
+                j += 1
+            else:
+                while j < n and text[j] not in " \t;|&<>":
+                    j += 1
+                target = text[start:j]
+            if not _harmless(target):
+                targets.append(target)
+            out.append(" ")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), targets
+
+
+def _drop_inputs(toks: list[str]) -> list[str]:
+    """Arguments without ``< file`` input redirections."""
+    args: list[str] = []
     i = 0
     while i < len(toks):
         t = toks[i]
-        m = _REDIRECT_TOKEN_RE.match(t)
-        if m and not re.fullmatch(r"\d?>&\d", t):
-            target = m.group(1)
-            if not target and i + 1 < len(toks):
-                target = toks[i + 1]
-                i += 1
-            if target and not target.startswith("/dev/") and not re.fullmatch(r"&?\d", target):
-                targets.append(target)
-        elif t == "<":
-            i += 1  # input file
-        elif t.startswith("<") and not t.startswith("<<"):
-            pass
-        else:
-            args.append(t)
+        if t == "<":
+            i += 2
+            continue
+        if t.startswith("<") and not t.startswith(("<<", "<(")):
+            i += 1
+            continue
+        args.append(t)
         i += 1
-    return args, targets
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -349,36 +417,56 @@ def _top_level_where(text: str) -> tuple[str, str]:
     return text, ""
 
 
-def _split_sql(sql: str) -> list[str]:
-    sql = _BLOCK_COMMENT_RE.sub(" ", sql)
-    out: list[str] = []
+def _split_sql(sql: str) -> list[tuple[str, bool]]:
+    """Statements with comments removed, and whether each had a comment.
+
+    ``/*! … */`` is executed by MySQL, so it counts as a comment that hides
+    code: the statement is reported as unreadable when it writes.
+    """
+    out: list[tuple[str, bool]] = []
     buf: list[str] = []
+    commented = False
     quote = ""
-    for ch in sql:
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
         if quote:
             buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(sql[i + 1])
+                i += 2
+                continue
             if ch == quote:
                 quote = ""
-        elif ch in "'\"`":
+            i += 1
+            continue
+        if ch in "'\"`":
             quote = ch
             buf.append(ch)
+        elif sql.startswith("/*", i):
+            end = sql.find("*/", i + 2)
+            commented = True
+            buf.append(" ")
+            i = n if end < 0 else end + 2
+            continue
+        elif ch == "#" or (sql.startswith("--", i) and (i + 2 >= n or sql[i + 2] in " \t\n")):
+            end = sql.find("\n", i)
+            commented = True
+            i = n if end < 0 else end
+            continue
         elif ch == ";":
-            out.append("".join(buf))
-            buf = []
+            stmt = "".join(buf).strip()
+            if stmt:
+                out.append((stmt, commented))
+            buf, commented = [], False
         else:
             buf.append(ch)
-    out.append("".join(buf))
-    cleaned = []
-    for stmt in out:
-        lines = [
-            ln.split(" -- ")[0]
-            for ln in stmt.splitlines()
-            if not ln.strip().startswith(("--", "#"))
-        ]
-        stmt = "\n".join(lines).strip()
-        if stmt:
-            cleaned.append(stmt)
-    return cleaned
+        i += 1
+    stmt = "".join(buf).strip()
+    if stmt:
+        out.append((stmt, commented))
+    return out
 
 
 def _where_text(where: str) -> str:
@@ -426,7 +514,7 @@ def _sql_steps(sql: str, db: str) -> list[_Step]:
             )
         pending_tables, pending_reads, pending_agg = [], 0, False
 
-    for stmt in _split_sql(sql):
+    for stmt, commented in _split_sql(sql):
         if (
             _READ_START_RE.match(stmt)
             and not _ANY_DB_WRITE_RE.search(stmt)
@@ -439,7 +527,11 @@ def _sql_steps(sql: str, db: str) -> list[_Step]:
                     pending_tables.append(t)
             continue
         flush()
-        if (out := _OUTFILE_RE.search(stmt)) and _READ_START_RE.match(stmt):
+        if commented:
+            steps.append(
+                _Step(f"{db} でコメント入りの SQL を実行する (`{_short(stmt, 40)}`)", "db_write")
+            )
+        elif (out := _OUTFILE_RE.search(stmt)) and _READ_START_RE.match(stmt):
             tables = "、".join(f"`{t}`" for t in _FROM_RE.findall(stmt)[:6]) or "テーブル"
             steps.append(
                 _Step(
@@ -449,7 +541,8 @@ def _sql_steps(sql: str, db: str) -> list[_Step]:
         elif m := _UPDATE_RE.match(stmt):
             set_part, where = _top_level_where(m.group(2))
             cols = _set_columns(set_part)
-            col_text = "、".join(f"`{c}`" for c in cols) + " 列" if cols else "列"
+            more_cols = f" ほか {len(cols) - 5}" if len(cols) > 5 else ""
+            col_text = "、".join(f"`{c}`" for c in cols[:5]) + more_cols + " 列" if cols else "列"
             steps.append(
                 _Step(
                     f"{db} の `{m.group(1)}` の {col_text}を変える{_where_text(where)}", "db_write"
@@ -482,10 +575,6 @@ def _sql_steps(sql: str, db: str) -> list[_Step]:
     return steps
 
 
-_QUOTED_SQL_RE = re.compile(
-    r"([\"'])\s*((?:SELECT|UPDATE|INSERT|DELETE|REPLACE|ALTER|DROP|TRUNCATE|CREATE)\b[^\"']*)\1",
-    re.I,
-)
 #: PHP calls a "read the DB and print" script may make. Anything else is shown.
 _PHP_READ_ONLY_CALLS = {
     "define", "include", "require", "include_once", "require_once", "explode", "implode",
@@ -499,20 +588,71 @@ _PHP_READ_ONLY_CALLS = {
     "getenv",
 }  # fmt: skip
 _PHP_CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+#: Function names that change something, also when passed as a string callback.
+_PHP_DANGER_NAMES = {
+    "unlink", "rmdir", "rename", "copy", "mkdir", "touch", "symlink", "link", "chmod",
+    "chown", "file_put_contents", "fopen", "fwrite", "fputs", "exec", "shell_exec", "system",
+    "passthru", "popen", "proc_open", "mail", "curl_exec", "fsockopen", "eval", "assert",
+}  # fmt: skip
+
+
+def _php_scan(code: str) -> tuple[str, list[str], bool]:
+    """Code with strings and comments removed, the string contents, and whether
+    the scan could follow the code (heredoc strings and unclosed quotes cannot)."""
+    out: list[str] = []
+    literals: list[str] = []
+    i = 0
+    n = len(code)
+    ok = "<<<" not in code
+    while i < n:
+        ch = code[i]
+        if ch in "'\"":
+            j = i + 1
+            buf: list[str] = []
+            while j < n and code[j] != ch:
+                if code[j] == "\\" and j + 1 < n:
+                    buf.append(code[j + 1])
+                    j += 2
+                    continue
+                buf.append(code[j])
+                j += 1
+            if j >= n:
+                ok = False
+            literals.append("".join(buf))
+            out.append("''")
+            i = j + 1
+        elif code.startswith("//", i) or (ch == "#" and not code.startswith("#[", i)):
+            end = code.find("\n", i)
+            i = n if end < 0 else end
+        elif code.startswith("/*", i):
+            end = code.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out), literals, ok
 
 
 def _php_extra_calls(code: str) -> list[str]:
     """Calls in a PHP script that are not on the read-only allowlist."""
-    calls: list[str] = []
-    # SQL inside string literals (COUNT(...)) is not a PHP call.
-    code = re.sub(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"", "''", code)
-    for m in _PHP_CALL_RE.finditer(code):
+    stripped, literals, ok = _php_scan(code)
+    calls: list[str] = [] if ok else ["(読めない書き方)"]
+    for m in _PHP_CALL_RE.finditer(stripped):
         name = m.group(1)
         if name not in _PHP_READ_ONLY_CALLS and name not in calls:
             calls.append(name)
-    if "`" in code:
+    for lit in literals:
+        if lit.strip() in _PHP_DANGER_NAMES and lit.strip() not in calls:
+            calls.append(lit.strip())
+    if "`" in stripped:
         calls.append("`…`")
     return calls
+
+
+def _php_sql(code: str) -> list[str]:
+    """SQL string literals in a PHP script."""
+    _, literals, _ = _php_scan(code)
+    return [lit for lit in literals if _SQL_START_RE.match(lit)]
 
 
 def _looks_like_sql(text: str) -> bool:
@@ -590,13 +730,14 @@ class _Ctx:
     #: Contents of files written by a heredoc, keyed by (host, path). A path
     #: written any other way afterwards is forgotten.
     files: dict[tuple[str, str], str] = field(default_factory=dict)
+    depth: int = 0
 
     def forget(self, host: str, path: str) -> None:
         self.files.pop((host, path), None)
 
 
 def _curl_steps(args: list[str], of: str, host: str) -> list[_Step]:
-    url = next((t for t in args[1:] if t.startswith("http")), "")
+    urls = [t for t in args[1:] if t.startswith("http")]
     method = ""
     sends = False
     unknown: list[str] = []
@@ -647,7 +788,7 @@ def _curl_steps(args: list[str], of: str, host: str) -> list[_Step]:
                 take(role, rest or nxt)
                 break
         i += 1
-    shown = f"`{_short(url, 80)}`"
+    shown = "、".join(f"`{_short(u, 80)}`" for u in urls) or "(URL なし)"
     if unknown:
         steps = [
             _Step(
@@ -660,7 +801,7 @@ def _curl_steps(args: list[str], of: str, host: str) -> list[_Step]:
     else:
         steps = [_Step(f"{shown} を読む", "read")]
     for target in outputs:
-        if target != "-" and not target.startswith("/dev/"):
+        if not _harmless(target):
             steps.append(_file_step(f"{of}結果を `{target}` に書き込む", target, host))
     return steps
 
@@ -671,28 +812,41 @@ def _describe(cmd: _Cmd, host: str, db_name: str, ctx: _Ctx) -> list[_Step]:
     where = _place(host)
     at = f"{where}で " if where else ""
     of = f"{where}の" if where else ""
-    raw = _tokens(text)
+    clean, redirects = _scan_redirects(text)
+    raw = _tokens(clean)
     if raw is None or cmd.broken:
         return [
             _Step(f"{at}読めないコマンドを実行する (`{_short(text, 40)}`)", "unknown", host=host)
         ]
-    toks, redirects = _strip_redirects(raw)
+    toks = _drop_inputs(raw)
 
     # "cat > /tmp/x <<EOF" — a file written from a heredoc, remembered by content.
     if toks[:1] == ["cat"] and len(toks) == 1 and len(redirects) == 1:
         path = redirects[0]
-        ctx.files[(host, path)] = cmd.body
+        if cmd.body:
+            ctx.files[(host, path)] = cmd.body
+        else:
+            ctx.forget(host, path)  # content from elsewhere (< file): unknown
         label = "一時ファイル" if _is_temp(path) else "ファイル"
         verb = f"{where}に{label} `{path}` を置く" if where else f"{label} `{path}` を作る"
         step = _file_step(verb, path, host)
         step.temp_upload = _is_temp(path) and bool(cmd.body)
+        step.keep_memory = True
         return [step]
 
     writes = []
     for target in redirects:
         ctx.forget(host, target)
         writes.append(_file_step(f"{of}出力をファイル `{target}` に書き込む", target, host))
-    return _describe_args(cmd, toks, host, db_name, ctx, where, at, of) + writes
+    steps = _describe_args(cmd, toks, host, db_name, ctx, where, at, of) + writes
+    if any(s.kind not in _SAFE_KINDS and not s.keep_memory for s in steps):
+        # Something changed between writing a file and running it: what a
+        # remembered file contains is no longer known.
+        ctx.files.clear()
+    return steps
+
+
+_SAFE_KINDS = {"read", "log", "db_read"}
 
 
 def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
@@ -710,6 +864,10 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
         return []
     name = toks[0].rsplit("/", 1)[-1]
     db = db_name or ("本番 DB" if _PROD_RE.search(host) else "DB")
+
+    if name == "cd":
+        ctx.files.clear()
+        return []
 
     if name == "ssh":
         rest = toks[1:]
@@ -760,6 +918,7 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
             step = _file_step(
                 f"`{src}` を{_place(h)}の{label} `{p}` に送って置く{shown_flags}", p, h
             )
+            step.keep_memory = (h, p) in ctx.files
             if any(f.startswith(("--del", "--remove")) for f in flags):
                 step.kind = "file"
                 step.text += "。宛先にしか無いファイル・送り元のファイルを消すことがある"
@@ -777,6 +936,11 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
                 )
             ]
         return [_Step(f"{of}{_cmdline(toks)} を実行する", "file", host=host)]
+
+    if any("$" in t for t in toks[1:]) and name not in {"mysql", "mariadb"} | _INTERPRETERS:
+        return [
+            _Step(f"{at}{_cmdline(toks)} を実行する (変数の中身は読めず)", "unknown", host=host)
+        ]
 
     # SQL on stdin (heredoc / piped) or via mysql -e, only for commands that read it.
     sql = (
@@ -826,9 +990,12 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
             return steps
 
     if name == "tee" and len(toks) > 1:
-        path = toks[-1]
-        ctx.forget(host, path)
-        return [_file_step(f"{of}ファイル `{path}` に書き込む", path, host)]
+        paths = [t for t in toks[1:] if not t.startswith("-")]
+        for path in paths:
+            ctx.forget(host, path)
+        listed = "、".join(f"`{x}`" for x in paths)
+        kind = "temp" if paths and all(_is_temp(x) for x in paths) else "file"
+        return [_Step(f"{of}ファイル {listed} に書き込む", kind, host=host)]
 
     if name in {"rm", "unlink", "shred", "rmdir"}:
         paths = [t for t in toks[1:] if not t.startswith("-")]
@@ -858,20 +1025,29 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
         ctx.forget(host, target)
         return [_file_step(f"{of}ファイル `{target}` を書き換える", target, host)]
     if name in {"cp", "mv", "install", "ln"}:
-        args = [t for t in toks[1:] if not t.startswith("-")]
-        if len(args) >= 2:
-            ctx.forget(host, args[-1])
+        dest = ""
+        if "-t" in toks and toks.index("-t") + 1 < len(toks):
+            dest = toks[toks.index("-t") + 1]
+        args = [t for t in toks[1:] if not t.startswith("-") and t != dest]
+        if not dest and len(args) >= 2:
+            dest, args = args[-1], args[:-1]
+        if dest and args:
+            ctx.forget(host, dest)
+            if dest.endswith("/"):
+                ctx.files.clear()
             verb = {"cp": "コピーする", "mv": "移動する", "install": "置く", "ln": "リンクを張る"}[
                 name
             ]
-            step = _file_step(
-                f"{of}`{' '.join(args[:-1])}` を `{args[-1]}` に{verb}", args[-1], host
-            )
-            if name == "mv" and not all(_is_temp(a) for a in args[:-1]):
+            step = _file_step(f"{of}`{' '.join(args)}` を `{dest}` に{verb}", dest, host)
+            if name == "mv" and not all(_is_temp(a) for a in args):
                 step.kind = "file"
             return [step]
     if name in {"chmod", "chown"}:
-        return [_file_step(f"{of}{_cmdline(toks)} で権限を変える", toks[-1], host)]
+        paths = [t for t in toks[2:] if not t.startswith("-")]
+        kind = "temp" if paths and all(_is_temp(x) for x in paths) else "file"
+        step = _Step(f"{of}{_cmdline(toks)} で権限を変える", kind, host=host)
+        step.keep_memory = all((host, x) in ctx.files for x in paths) and bool(paths)
+        return [step]
 
     if name in {"systemctl", "service"}:
         words = [t for t in toks[1:] if not t.startswith("-")]
@@ -925,13 +1101,17 @@ def _describe_args(  # noqa: PLR0911, PLR0912 — one branch per command family
         if script_path.startswith("-"):
             return [_Step(f"{at}{_cmdline(toks)} で書いたコードを実行する", "unknown", host=host)]
         known = ctx.files.get((host, script_path))
-        if known is not None and name in {"bash", "sh"}:
+        if known is not None and name in {"bash", "sh"} and ctx.depth < 2:
             steps = [_Step(f"{at}`{script_path}` を実行する (中身は次のとおり)", "temp", host=host)]
-            for sub in _split_commands(known):
-                steps += _describe(sub, host, db_name, ctx)
+            ctx.depth += 1
+            try:
+                for sub in _split_commands(known):
+                    steps += _describe(sub, host, db_name, ctx)
+            finally:
+                ctx.depth -= 1
             return steps
         if known is not None and name == "php":
-            found = [m.group(2) for m in _QUOTED_SQL_RE.finditer(known)]
+            found = _php_sql(known)
             extra = _php_extra_calls(known)
             if found and not extra:
                 steps = _sql_steps(";\n".join(found), db)
@@ -1030,7 +1210,7 @@ _NET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             # Plain /tmp/ files are scratch; /tmp/.. is not.
             r"\b(?:rm|rmdir|unlink|shred|truncate|dd)\s+(?:-\S+\s+)*(?!/tmp/(?!\S*\.\.))[/~.\w$]"
-            r"|\bsed\s+(?:\S+\s+)*-i|\s(?:\d|&)?>>?\s*(?!/dev/|/tmp/(?!\S*\.\.))[/~.$]"
+            r"|\bsed\s+(?:\S+\s+)*-i|\s(?:\d|&)?>>?\s*(?!/dev/(?:null|stdout|stderr|fd/)|/tmp/(?!\S*\.\.))[/~.$]"
             r"|\bfind\b[^\n]*\s-(?:delete|exec|fprint)|INTO\s+(?:OUTFILE|DUMPFILE)\b"
             r"|\bfopen\s*\([^)]*['\"][wax]"
         ),
