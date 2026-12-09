@@ -17,11 +17,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from claude_code_core import approvals
-from claude_code_core.approval_summary import mask_secrets, summarize_permission
+from claude_code_core.approval_summary import build_card, mask_secrets
 from claude_code_core.runner import ClaudeRunner
 from claude_code_core.types import PermissionRequest
 
-DB_DDL = "DR" + "OP TABLE t"  # built from parts so tooling guards do not trip on the literal
+# Built from parts so tooling guards do not trip on the literal.
+DB_SET = "UP" + "DATE"
 
 # Fictional stand-in for the #1396 request: upload a temporary PHP file to
 # production, run an aggregate SQL through it, delete it. Not runnable.
@@ -49,136 +50,149 @@ def _request(command: str, description: str = "", reason: str = "") -> Permissio
     return PermissionRequest("req-1", "Bash", tool_input, reason=reason)
 
 
-class TestSummaryIsTiedToTheRequest:
-    def test_prod_temp_file_and_sql_reads_as_a_prod_write(self) -> None:
-        s = summarize_permission(
+class TestCardSaysWhatAndWhy:
+    """The card names one permission, the reason, and the steps — read from the command."""
+
+    def test_prod_temp_file_and_aggregate_read(self) -> None:
+        card = build_card(
+            "Bash", {"command": PROD_TEMP_PHP, "description": "テンプレートの件数を調べるため"}
+        )
+
+        assert card.title == "本番 DB の読み取りの許可をください"
+        assert card.why == "テンプレートの件数を調べるため"
+        assert card.steps == [
+            "本番サーバーに一時ファイル `/tmp/count_tpl_example.php` を置く",
+            "本番 DB の `templates_example` を読む (集計 1 本)",
+            "本番サーバーの一時ファイル `/tmp/count_tpl_example.php` を消す",
+        ]
+
+    def test_column_change_names_table_column_and_rows(self) -> None:
+        command = "ssh prod-kls \"mysql kls -e '" + DB_SET + " users SET status=1 WHERE id=123'\""
+        card = build_card("Bash", {"command": command, "description": "PO 指示の解除のため"})
+
+        assert card.title == "本番 DB の変更の許可をください"
+        assert card.steps == ["本番 DB の `users` の `status` 列を変える (WHERE id=123)"]
+
+    def test_change_without_where_says_all_rows(self) -> None:
+        command = "mysql kls -e '" + DB_SET + " users SET status=1'"
+        card = build_card("Bash", {"command": command})
+
+        assert "全行" in card.steps[0]
+
+    def test_nginx_log_read(self) -> None:
+        card = build_card(
+            "Bash", {"command": "ssh prod-kls 'sudo tail -n 50 /var/log/nginx/error.log'"}
+        )
+
+        assert card.title == "本番のログを読む許可をください"
+        assert card.steps == ["本番サーバーの nginx のログ `/var/log/nginx/error.log` を読む"]
+
+    def test_multi_step_flow_keeps_order(self) -> None:
+        card = build_card(
             "Bash",
-            {"command": PROD_TEMP_PHP, "description": "テンプレート利用規模を調べる"},
-            "本番への書き込み (heredoc)",
+            {"command": "sudo systemctl restart php-fpm && curl -s https://x.invalid/health"},
         )
 
-        assert "本番" in s.headline
-        assert "変更を伴う操作" in s.headline
-        assert "prod-kls" in s.environment and "本番" in s.environment
-        assert s.changes.startswith("あり")
-        assert "ファイルの作成・上書き" in s.changes
-        assert "ファイルの削除" in s.changes
-        assert "DB の読み取り・集計" in s.operations
-        assert "未確認" in s.load
-        assert s.db_writes.startswith("未確認")  # SELECT only: DB write not found, not "none"
-        # read + write in one request must be called out as "both are allowed"
-        assert "両方を許可" in s.read_write_note
+        assert card.title == "サービスを操作する許可をください"
+        assert card.steps == [
+            "サービス `php-fpm` を再起動する",
+            "`https://x.invalid/health` を読む",
+        ]
 
-    def test_self_report_never_overrides_what_the_command_does(self) -> None:
-        """The AI saying 'read only, no change' must not make the card say so."""
-        s = summarize_permission(
-            "Bash",
-            {"command": PROD_TEMP_PHP, "description": "読み取りのみ。変更なし・安全です"},
-            "",
-        )
+    def test_db_change_outranks_a_read_in_the_title(self) -> None:
+        sql = "SELECT id FROM users WHERE id=1; " + DB_SET + " users SET status=1 WHERE id=1"
+        card = build_card("Bash", {"command": f'mysql kls -e "{sql}"'})
 
-        assert s.changes.startswith("あり")
-        assert "自己申告" in s.render()
-        assert s.purpose == "読み取りのみ。変更なし・安全です"  # shown, but only as the purpose
+        assert card.title == "DB の変更の許可をください"
 
-    def test_nothing_detected_is_unconfirmed_not_safe(self) -> None:
-        s = summarize_permission("Bash", {"command": "./some-tool --flag"}, "")
+    def test_ssh_with_options_still_reads_as_prod(self) -> None:
+        card = build_card("Bash", {"command": "ssh -t prod-kls sudo systemctl restart nginx"})
 
-        assert "未確認" in s.changes
-        assert "未確認" in s.sends
-        assert s.load == "未確認"
-        assert s.reason == "未確認"
-        for line in (s.changes, s.sends, s.load):
-            assert "なし" not in line.replace("検出されず", "")
-            assert "安全" not in line
+        assert card.steps == ["本番サーバーのサービス `nginx` を再起動する"]
+        assert card.title == "本番のサービスを操作する許可をください"
 
-    def test_unknown_tool_is_unconfirmed(self) -> None:
-        s = summarize_permission("mcp__x__do", {"a": 1}, "")
+    def test_http_change(self) -> None:
+        card = build_card("Bash", {"command": "curl -X DELETE https://api.invalid/accounts/42"})
 
-        assert s.environment == "未確認"
-        assert "未確認" in s.operations
+        assert card.steps == ["`https://api.invalid/accounts/42` に DELETE を送る"]
 
-    def test_details_quote_the_exact_command(self) -> None:
-        s = summarize_permission("Bash", {"command": "rm -rf /tmp/example-dir"}, "")
+    def test_push_and_merge(self) -> None:
+        card = build_card("Bash", {"command": "git push origin main && gh pr merge 42"})
 
-        assert "rm -rf /tmp/example-dir" in s.details
-        assert "rm -rf /tmp/example-dir" in s.render()
+        assert card.title == "GitHub への反映の許可をください"
+        assert card.steps == ["git の変更を push する (origin main)", "PR 42 をマージする"]
 
-    def test_external_send_is_detected(self) -> None:
-        s = summarize_permission(
-            "Bash", {"command": "curl -X POST https://example.invalid/api -d '{}'"}, ""
-        )
+    def test_noise_commands_are_not_steps(self) -> None:
+        card = build_card("Bash", {"command": "cd /tmp && echo hi && ls -la 2>/dev/null"})
 
-        assert s.sends.startswith("あり")
+        assert card.steps == ["`ls` を実行する"]
 
-    def test_file_write_tool(self) -> None:
-        s = summarize_permission("Write", {"file_path": "/etc/example.conf", "content": "x"}, "")
+    def test_write_and_edit_tools(self) -> None:
+        assert build_card("Write", {"file_path": "/etc/x.conf", "content": "a"}).steps == [
+            "ファイル `/etc/x.conf` に書き込む (新規作成か上書き)"
+        ]
+        assert build_card("Edit", {"file_path": "/etc/x.conf"}).steps == [
+            "ファイル `/etc/x.conf` を書き換える"
+        ]
 
-        assert "/etc/example.conf" in s.changes
+    def test_missing_reason_is_said_plainly(self) -> None:
+        assert build_card("Bash", {"command": "ls"}).why == "(作業 AI が理由を書いていません)"
+
+    def test_many_steps_are_counted(self) -> None:
+        command = " && ".join(f"rm /tmp/f{i}" for i in range(12))
+        body = approvals.permission_prompt(_request(command)).question
+
+        assert "ほか 4 手順" in body
 
 
-class TestNoFalseCertainty:
-    def test_unquoted_ssh_with_options_still_reads_as_prod(self) -> None:
-        s = summarize_permission(
-            "Bash", {"command": "ssh -t prod-kls sudo systemctl restart nginx"}, ""
-        )
+class TestScriptIsBehindAButton:
+    def test_script_is_not_on_the_card_but_in_details(self) -> None:
+        prompt = approvals.permission_prompt(_request("rm -rf /tmp/example-dir"))
 
-        assert "本番" in s.environment and "本番" in s.headline
-        assert s.changes.startswith("あり")
+        assert "rm -rf /tmp/example-dir" not in prompt.question
+        assert prompt.details is not None and "rm -rf /tmp/example-dir" in prompt.details
+        assert "スクリプト" in prompt.details_label
 
-    def test_http_delete_to_prod_is_a_change(self) -> None:
-        s = summarize_permission(
-            "Bash", {"command": "curl -X DELETE https://prod.example.invalid/accounts/42"}, ""
-        )
-
-        assert "本番" in s.environment
-        assert s.changes.startswith("あり")
-
-    def test_no_ssh_is_not_stated_as_this_server(self) -> None:
-        s = summarize_permission("Bash", {"command": "mysql -h db.example.invalid -e 'x'"}, "")
-
-        assert s.environment.startswith("未確認")
-
-    @pytest.mark.parametrize(
-        "command",
-        [
-            "php -r '$a->b();'",
-            "mysql -e 'SELECT * FROM t WHERE n > 5'",
-            "ls /tmp 2>/dev/null",
-            "ls /tmp >/dev/null 2>&1",
-        ],
-    )
-    def test_arrow_comparison_and_dev_null_are_not_writes(self, command: str) -> None:
-        assert not summarize_permission("Bash", {"command": command}, "").changes.startswith("あり")
-
-    def test_redirect_to_a_path_is_a_write(self) -> None:
-        s = summarize_permission("Bash", {"command": "cat /tmp/a > /tmp/b"}, "")
-
-        assert s.changes.startswith("あり")
-
-    def test_headline_does_not_understate_by_rule_order(self) -> None:
-        command = "rm /tmp/x; mysql -e '" + DB_DDL + "'"
-        s = summarize_permission("Bash", {"command": command}, "")
-
-        assert "変更を伴う操作" in s.headline
-        assert "DB の構造変更" in s.changes
-
-    def test_details_show_every_field_not_only_the_command(self) -> None:
+    def test_extra_fields_are_in_details(self) -> None:
         prompt = approvals.permission_prompt(
-            PermissionRequest(
-                "r", "Bash", {"command": "ls", "dangerouslyDisableSandbox": True}, reason=""
-            )
+            PermissionRequest("r", "Bash", {"command": "ls", "dangerouslyDisableSandbox": True})
         )
 
-        assert "dangerouslyDisableSandbox" in prompt.question
+        assert "dangerouslyDisableSandbox" in (prompt.details or "")
 
-    def test_long_input_says_it_is_not_fully_shown_and_fits_discord(self) -> None:
-        command = "echo start; " + "x" * 9000 + "; rm -rf /tmp/hidden-tail"
-        prompt = approvals.permission_prompt(_request(command))
+    def test_card_fits_discord_even_for_a_huge_script(self) -> None:
+        prompt = approvals.permission_prompt(_request("echo " + "x" * 20000 + " > /tmp/big"))
 
         assert len(prompt.question) <= 4096
-        assert "全文は表示できていません" in prompt.question
-        assert "表示外の部分も実行されます" in prompt.question
+        assert len(prompt.header) <= 256
+
+    async def test_button_shows_script_without_answering(self) -> None:
+        from claude_discord.discord_ui.prompt_views import ChoiceView, _DetailsButton
+
+        view = ChoiceView(approvals.permission_prompt(_request("ls /tmp/example")))
+        button = next(c for c in view.children if isinstance(c, _DetailsButton))
+        interaction = MagicMock()
+        interaction.response.send_message = AsyncMock()
+
+        await button.callback(interaction)
+
+        kwargs = interaction.response.send_message.await_args.kwargs
+        assert kwargs["ephemeral"] is True
+        assert "ls /tmp/example" in interaction.response.send_message.await_args.args[0]
+        assert not view._future.done()  # the card is still waiting for an answer
+
+    async def test_long_script_is_sent_as_a_file(self) -> None:
+        from claude_discord.discord_ui.prompt_views import ChoiceView, _DetailsButton
+
+        view = ChoiceView(approvals.permission_prompt(_request("echo " + "y" * 5000)))
+        button = next(c for c in view.children if isinstance(c, _DetailsButton))
+        interaction = MagicMock()
+        interaction.response.send_message = AsyncMock()
+
+        await button.callback(interaction)
+
+        kwargs = interaction.response.send_message.await_args.kwargs
+        assert kwargs["ephemeral"] is True and kwargs["file"].filename == "script.txt"
 
 
 class TestSecretsAreMasked:
@@ -200,7 +214,7 @@ class TestSecretsAreMasked:
     )
     def test_secret_never_reaches_the_card(self, secret_text: str) -> None:
         prompt = approvals.permission_prompt(_request(secret_text, description=secret_text))
-        shown = prompt.header + prompt.question
+        shown = prompt.header + prompt.question + (prompt.details or "")
 
         assert "hunter2-example" not in shown
         assert "abcdefghijklmnop" not in shown
@@ -210,13 +224,13 @@ class TestSecretsAreMasked:
         tool_input = {"file_path": "/tmp/x.json", "content": '{"password": "hunter2-example"}'}
         prompt = approvals.permission_prompt(PermissionRequest("r", "Write", tool_input))
 
-        assert "hunter2-example" not in prompt.question
+        assert "hunter2-example" not in prompt.question + (prompt.details or "")
 
     def test_secret_in_a_path_is_masked_in_the_summary_too(self) -> None:
         tool_input = {"file_path": "/tmp/TOKEN=hunter2-example", "content": ""}
         prompt = approvals.permission_prompt(PermissionRequest("r", "Write", tool_input))
 
-        assert "hunter2-example" not in prompt.question + prompt.header
+        assert "hunter2-example" not in prompt.question + prompt.header + (prompt.details or "")
 
     @pytest.mark.parametrize(
         "text",

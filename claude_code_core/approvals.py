@@ -30,7 +30,7 @@ import logging
 import os
 from typing import Any, Literal
 
-from .approval_summary import render_card, summarize_permission
+from .approval_summary import build_card, render_card
 from .frontend import Choice, ChoicePrompt, FormField, FormPrompt, Mention
 from .types import ElicitationRequest, PermissionRequest
 
@@ -166,16 +166,20 @@ def permission_prompt(request: PermissionRequest, *, notify: Mention | None = No
 
 
 def _permission_prompt_ja(request: PermissionRequest, *, notify: Mention | None) -> ChoicePrompt:
-    """The plain-language card: summary first, raw input in a details block.
+    """The plain-language card: what permission, why, and the steps.
+
+    The script itself sits behind a "show script" button.
 
     Same gate as the English card: same approvers, same timeout, timeout
     denies, and the answer is bound to this request id only.
     """
-    summary = summarize_permission(request.tool_name, request.tool_input, request.reason)
-    header, body = render_card(summary)
+    card = build_card(request.tool_name, request.tool_input)
+    header, body = render_card(card)
     return ChoicePrompt(
         question=body,
         header=header,
+        details=card.details,
+        details_label="📄 スクリプトを見る",
         choices=(
             Choice(value=ALLOW, label="✅ この操作を1回許可", style="positive"),
             Choice(value=DENY, label="❌ 実行しない", style="destructive"),

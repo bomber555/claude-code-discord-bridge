@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import logging
 
 import discord
@@ -76,6 +77,8 @@ class ChoiceView(discord.ui.View):
         else:
             for choice in choices:
                 self.add_item(_ChoiceButton(self, choice))
+        if prompt.details:
+            self.add_item(_DetailsButton(prompt.details, prompt.details_label))
 
     async def wait_for_answer(self) -> tuple[str, ...] | None:
         """Await the user's choice, or fall back when the clock runs out."""
@@ -168,6 +171,28 @@ class _ChoiceButton(discord.ui.Button):
             await interaction.response.defer()
         self._owner._resolve((self._value,))
         await _disable(interaction, self._owner)
+
+
+class _DetailsButton(discord.ui.Button):
+    """Shows the prompt's details to the presser only. Never answers the prompt."""
+
+    #: Discord message content limit, minus the code fence.
+    _INLINE_LIMIT = 1900
+
+    def __init__(self, details: str, label: str) -> None:
+        super().__init__(label=label[:80], style=discord.ButtonStyle.secondary)
+        self._details = details
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        text = self._details
+        with contextlib.suppress(discord.HTTPException):
+            if len(text) <= self._INLINE_LIMIT:
+                await interaction.response.send_message(f"```\n{text}\n```", ephemeral=True)
+            else:
+                data = io.BytesIO(text.encode("utf-8"))
+                await interaction.response.send_message(
+                    file=discord.File(data, filename="script.txt"), ephemeral=True
+                )
 
 
 class _ChoiceSelect(discord.ui.Select):

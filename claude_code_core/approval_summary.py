@@ -1,45 +1,38 @@
-"""A plain-language summary of a tool permission request (Japanese card).
+"""The plain-language permission card: what for, what permission, which steps.
 
-Why this exists
----------------
-A permission card that shows only the raw tool input asks the approver to read
-code. When the command uploads a temporary PHP file to production, runs an
-aggregate SQL there and deletes the file, the approver cannot tell from a JSON
-blob that this is a write to production. This module turns the request into
-the few facts a person decides on: what for, where, what it changes, what it
-sends out, how far the permission reaches, and what happens if they refuse.
+What the card says
+------------------
+An approver decides on three things, and the card shows only those:
 
-What it must never do
----------------------
-Every line is derived from the request itself (tool name, tool input, the hook's
-reason). The working AI's own ``description`` is shown, but labelled as its own
-claim, and it never decides a safety line. Detection is pattern based and
-therefore incomplete, so the absence of a match is reported as
-"検出されず（未確認）", never as "なし" or "安全". Load is never inferred.
+* a title that asks for one concrete permission — "本番 DB の読み取りの許可をください"
+* why, in one sentence — the working AI's own ``description`` of the call
+* the steps, in order — "本番 DB の `users` の `status` 列を変える (WHERE id=123)"
 
-Secrets are masked in everything this module returns, including the details
-block that quotes the raw input.
+The title and the steps are read from the command itself (tables, columns,
+files, hosts), so they describe what will actually run. The raw script is not
+on the card; the approver opens it with a button when they want to read it.
+
+Everything returned here is masked for secrets of the common shapes.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+import shlex
+from dataclasses import dataclass, field
 from typing import Any
 
-#: Discord's embed description limit. The details block gets what the
-#: summary leaves of it; anything cut is said on the card.
+#: Discord's embed description limit.
 CARD_LIMIT = 4096
-
-_UNKNOWN = "未確認"
+#: Steps shown on the card; the rest are counted.
+MAX_STEPS = 8
 
 # ---------------------------------------------------------------------------
 # Secret masking
 # ---------------------------------------------------------------------------
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # PEM blocks
     (
         re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
         "-----PRIVATE KEY ***-----",
@@ -48,185 +41,453 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # only the scheme word ("Bearer") and leave the token itself.
     (re.compile(r"(?i)(authorization:\s*(?:bearer|token|basic)\s+)\S+"), r"\1***"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1***"),
-    # key=value, key: value, "key": "value" where the key names a secret.
-    # The key may be quoted (JSON) and may use hyphens (X-Api-Key).
     (
         re.compile(
             r"(?i)\b([A-Z0-9_-]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|PRIVATE[_-]?KEY|"
-            r"ACCESS[_-]?KEY|CREDENTIAL)[A-Z0-9_-]*)(\\?[\"']?\s*[=:]\s*)(\\\"(?:[^\"\\]|\\[^\"])*\\\"|\"[^\"]*\"|'[^']*'|[^\s,}]+)"
+            r"ACCESS[_-]?KEY|CREDENTIAL)[A-Z0-9_-]*)(\\?[\"']?\s*[=:]\s*)"
+            r"(\\\"(?:[^\"\\]|\\[^\"])*\\\"|\"[^\"]*\"|'[^']*'|[^\s,}]+)"
         ),
         r"\1\2***",
     ),
-    # --password x / --token x / --secret x (space separated)
     (re.compile(r"(?i)(--(?:password|passwd|token|secret|api-key)\s+)\S+"), r"\1***"),
-    # mysql -pSECRET, sshpass -p SECRET
     (re.compile(r"(\b(?:mysql\w*|mariadb\w*)\b[^\n|;]*?\s-p)(?!\s)\S+"), r"\1***"),
     (re.compile(r"(\bsshpass\s+-p\s*)\S+"), r"\1***"),
-    # curl -u user:pass
     (re.compile(r"(\s(?:-u|--user)\s+[^:\s]+:)\S+"), r"\1***"),
-    # Well-known token shapes
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "gh*_***"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "github_pat_***"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "sk-***"),
     (re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b"), "xox*-***"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA***"),
-    # URL credentials: scheme://user:pass@host
     (re.compile(r"(://[^/\s:@]+:)[^@\s/]+@"), r"\1***@"),
 )
 
 
 def mask_secrets(text: str) -> str:
-    """Replace credentials of the common shapes with ``***``.
-
-    Pattern based, so not complete: an unusual shape passes through. The card
-    therefore does not claim that secrets are hidden.
-    """
+    """Replace credentials of the common shapes with ``***``."""
     for pattern, replacement in _SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
 
 
 # ---------------------------------------------------------------------------
-# Detection
+# Splitting a shell command into steps
 # ---------------------------------------------------------------------------
+
+_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
 
 
 @dataclass
-class _Finding:
-    label: str
-    writes: bool = False
-    sends: bool = False
-    reads: bool = False
+class _Cmd:
+    text: str
+    body: str = ""  # heredoc fed to this command's stdin
 
 
-_REMOTE_RE = re.compile(r"\b(?:ssh|scp|rsync|sftp)\b")
-_PROD_WORD_RE = re.compile(r"(?i)[\w.@-]*prod[\w.-]*")
+def _split_top_level(line: str) -> list[str]:
+    """Split on ``&&``, ``||``, ``;`` and ``|`` outside quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+            buf.append(ch)
+        elif line.startswith(("&&", "||"), i):
+            parts.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        elif ch in ";|":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return [p.strip() for p in parts if p.strip()]
 
-_BASH_RULES: tuple[tuple[re.Pattern[str], _Finding], ...] = (
-    (re.compile(r"\b(?:scp|rsync|sftp)\b"), _Finding("ファイルの転送", writes=True, sends=True)),
-    (
-        re.compile(
-            r"(?:\bcat\s*>|\btee\b|(?<![-=0-9&>])>>?\s*(?!/dev/(?:null|stderr|stdout))"
-            r"(?:/|~|\./|\$\{?\w|\"|'))"
-        ),
-        _Finding("ファイルの作成・上書き", writes=True),
-    ),
-    (re.compile(r"\b(?:rm|unlink|shred)\s"), _Finding("ファイルの削除", writes=True)),
-    (re.compile(r"\b(?:mv|cp|install|ln)\s"), _Finding("ファイルの移動・コピー", writes=True)),
-    (re.compile(r"\b(?:chmod|chown)\s"), _Finding("権限の変更", writes=True)),
-    (re.compile(r"\bsed\s+(?:-\S*\s+)*-i"), _Finding("ファイルの書き換え", writes=True)),
-    (
-        re.compile(r"(?i)\b(?:INSERT\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM|REPLACE\s+INTO)\b"),
-        _Finding("DB の書き込み", writes=True),
-    ),
-    (
-        re.compile(r"(?i)\b(?:DROP|TRUNCATE|ALTER|CREATE)\s+(?:TABLE|DATABASE|INDEX|VIEW)\b"),
-        _Finding("DB の構造変更", writes=True),
-    ),
-    (re.compile(r"(?i)\bSELECT\b[\s\S]*?\bFROM\b"), _Finding("DB の読み取り・集計", reads=True)),
-    (
-        re.compile(r"\b(?:systemctl|service)\s+(?:restart|stop|start|reload|enable|disable)\b"),
-        _Finding("サービスの起動・停止", writes=True),
-    ),
-    (re.compile(r"\bnginx\s+-s\b"), _Finding("サービスの再読み込み", writes=True)),
-    (re.compile(r"\bcrontab\b"), _Finding("cron の変更", writes=True)),
-    (
-        re.compile(r"\b(?:dnf|yum|apt(?:-get)?|pip|npm)\s+(?:install|remove|update|upgrade)\b"),
-        _Finding("パッケージの変更", writes=True),
-    ),
-    (re.compile(r"\bgit\s+push\b"), _Finding("git の push", writes=True, sends=True)),
-    (re.compile(r"\bgh\s+pr\s+merge\b"), _Finding("PR のマージ", writes=True, sends=True)),
-    (
-        re.compile(r"\bcurl\b[^\n]*-X\s*(?:PUT|PATCH|DELETE)\b"),
-        _Finding("HTTP での変更 (PUT/PATCH/DELETE)", writes=True, sends=True),
-    ),
-    (
-        re.compile(r"\bcurl\b[^\n]*(?:-X\s*POST\b|\s(?:-d|--data\S*|-F|--form)\s)"),
-        _Finding("HTTP での送信", sends=True),
-    ),
-    (re.compile(r"\bsudo\b"), _Finding("管理者権限 (sudo)")),
+
+def _split_commands(script: str) -> list[_Cmd]:
+    """Commands in order, each with the heredoc it reads, if any."""
+    lines = script.splitlines()
+    cmds: list[_Cmd] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        marker = _HEREDOC_RE.search(line)
+        body_lines: list[str] = []
+        if marker:
+            end = marker.group(2)
+            while i < len(lines) and lines[i].strip() != end:
+                body_lines.append(lines[i])
+                i += 1
+            i += 1  # the end marker
+        pieces = _split_top_level(line)
+        for piece in pieces:
+            cmd = _Cmd(piece)
+            if marker and _HEREDOC_RE.search(piece):
+                cmd.body = "\n".join(body_lines)
+            cmds.append(cmd)
+    return cmds
+
+
+def _tokens(text: str) -> list[str]:
+    try:
+        return shlex.split(text, comments=False, posix=True)
+    except ValueError:
+        return text.split()
+
+
+# ---------------------------------------------------------------------------
+# Describing one command
+# ---------------------------------------------------------------------------
+
+_PROD_RE = re.compile(r"(?i)prod")
+
+
+def _place(host: str) -> str:
+    if not host:
+        return ""
+    return "本番サーバー" if _PROD_RE.search(host) else f"`{host}`"
+
+
+@dataclass
+class _Step:
+    text: str
+    kind: str = "other"  # db_write / db_read / service / publish / log / send / file / other
+    path: str = ""
+    host: str = ""
+
+
+_SQL_SPLIT_RE = re.compile(r";;?\s*(?:\n|$)|;\s+(?=[A-Za-z])")
+_DB_WRITE_RE = re.compile(
+    r"(?is)^\s*(UPDATE\s+`?(\w+)`?\s+SET\s+(.+?)(?:\s+WHERE\s+(.+))?$"
+    r"|INSERT\s+(?:IGNORE\s+)?INTO\s+`?(\w+)`?"
+    r"|REPLACE\s+INTO\s+`?(\w+)`?"
+    r"|DELETE\s+FROM\s+`?(\w+)`?(?:\s+WHERE\s+(.+))?$)"
+)
+_DDL_RE = re.compile(
+    r"(?is)^\s*(ALTER|DROP|TRUNCATE|CREATE)\s+(?:TABLE|INDEX|VIEW|DATABASE)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?`?(\w+)`?"
+)
+_FROM_RE = re.compile(r"(?i)\b(?:FROM|JOIN)\s+`?([A-Za-z_]\w*)`?")
+_SELECT_RE = re.compile(r"(?is)^\s*(SELECT|EXPLAIN|SHOW|DESCRIBE)\b")
+_AGG_RE = re.compile(r"(?i)\b(COUNT|SUM|AVG|MAX|MIN|GROUP\s+BY)\b")
+
+
+def _short(text: str, limit: int = 60) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _sql_steps(sql: str, db: str) -> list[_Step]:
+    statements = [s.strip() for s in _SQL_SPLIT_RE.split(sql) if s and s.strip()]
+    steps: list[_Step] = []
+    read_tables: list[str] = []
+    reads = 0
+    aggregate = False
+    for stmt in statements:
+        ddl = _DDL_RE.match(stmt)
+        if ddl:
+            steps.append(
+                _Step(
+                    f"{db} の `{ddl.group(2)}` の構造を変える ({ddl.group(1).upper()})", "db_write"
+                )
+            )
+            continue
+        w = _DB_WRITE_RE.match(stmt)
+        if w:
+            if w.group(2):
+                cols = sorted(
+                    {c.split("=")[0].strip(" `") for c in re.split(r",(?![^()]*\))", w.group(3))}
+                )
+                where = f" (WHERE {_short(w.group(4))})" if w.group(4) else " (WHERE なし・全行)"
+                col_text = "、".join(f"`{c}`" for c in cols if c)
+                steps.append(
+                    _Step(f"{db} の `{w.group(2)}` の {col_text} 列を変える{where}", "db_write")
+                )
+            elif w.group(5) or w.group(6):
+                steps.append(_Step(f"{db} の `{w.group(5) or w.group(6)}` に行を足す", "db_write"))
+            else:
+                where = f" (WHERE {_short(w.group(8))})" if w.group(8) else " (WHERE なし・全行)"
+                steps.append(_Step(f"{db} の `{w.group(7)}` から行を消す{where}", "db_write"))
+            continue
+        if _SELECT_RE.match(stmt):
+            reads += 1
+            aggregate = aggregate or bool(_AGG_RE.search(stmt))
+            for t in _FROM_RE.findall(stmt):
+                if t not in read_tables and t.lower() not in {"select", "dual"}:
+                    read_tables.append(t)
+    if reads:
+        tables = "、".join(f"`{t}`" for t in read_tables[:6]) or "テーブル"
+        what = "集計" if aggregate else "クエリ"
+        steps.insert(0, _Step(f"{db} の {tables} を読む ({what} {reads} 本)", "db_read"))
+    return steps
+
+
+_STDIN_READERS = {
+    "cat",
+    "tee",
+    "php",
+    "mysql",
+    "mariadb",
+    "python",
+    "python3",
+    "psql",
+    "bash",
+    "sh",
+}
+_QUOTED_SQL_RE = re.compile(
+    r"([\"'])\s*((?:SELECT|UPDATE|INSERT|DELETE|REPLACE|ALTER|DROP|TRUNCATE|CREATE)\b[^\"']*)\1",
+    re.I,
 )
 
 
-def _bash_findings(command: str) -> tuple[list[_Finding], str, bool]:
-    """Findings, the target description, and whether production may be involved.
+def _sql_in_code(code: str) -> str:
+    """SQL string literals inside a script (PHP / Python), one per line."""
+    found = [m.group(2) for m in _QUOTED_SQL_RE.finditer(code)]
+    return ";\n".join(found) if found else code
 
-    The target is never stated as "this server": a command without ssh can
-    still reach elsewhere (mysql -h, curl, kubectl), so that case is 未確認.
-    Production is flagged whenever any word contains "prod" — over-reporting
-    is the safe side for a card that asks permission.
-    """
-    findings = [f for pattern, f in _BASH_RULES if pattern.search(command)]
-    prod_words = sorted(set(_PROD_WORD_RE.findall(command)))[:3]
-    if prod_words:
-        environment = "本番を含むとみられる (コマンド内: " + "、".join(prod_words) + ")"
-    elif _REMOTE_RE.search(command):
-        environment = f"別のサーバー (宛先は{_UNKNOWN})"
-    else:
-        environment = f"{_UNKNOWN} (ssh などは見つからず。このサーバーで動くとみられる)"
-    return findings, environment, bool(prod_words)
+
+_LOG_READERS = {"cat", "tail", "head", "grep", "zcat", "zgrep", "less", "awk", "wc", "sed"}
+_NOISE = {"echo", "printf", "cd", "true", "export", "sleep", "set", "date", ":"}
+_SERVICE_VERBS = {
+    "restart": "再起動する",
+    "stop": "止める",
+    "start": "起動する",
+    "reload": "再読み込みする",
+    "enable": "自動起動を有効にする",
+    "disable": "自動起動を無効にする",
+}
+
+
+def _redirect_target(text: str) -> str:
+    m = re.search(r"(?<![-=0-9&<>])>>?\s*([^\s;&|]+)", text)
+    if not m or m.group(1).startswith("/dev/"):
+        return ""
+    return m.group(1).strip("'\"")
+
+
+def _describe(cmd: _Cmd, host: str, db_name: str, files: dict[str, str]) -> list[_Step]:
+    """Steps for one command. ``files`` remembers what written files contain."""
+    # The heredoc marker belongs to the shell, not to the command's arguments.
+    cmd = _Cmd(_HEREDOC_RE.sub("", cmd.text).strip(), cmd.body)
+    toks = _tokens(cmd.text)
+    if not toks:
+        return []
+    if toks[0] == "sudo":
+        toks = toks[1:] or toks
+    name = toks[0].rsplit("/", 1)[-1]
+    where = _place(host)
+    at = f"{where}で " if where else ""
+    of = f"{where}の" if where else ""
+
+    if name == "ssh":
+        rest = [t for t in toks[1:]]
+        while rest and rest[0].startswith("-"):
+            opt = rest.pop(0)
+            if opt in {"-i", "-p", "-o", "-l", "-F", "-J"} and rest:
+                rest.pop(0)
+        if not rest:
+            return [_Step("ssh で接続する")]
+        target = rest[0].split("@")[-1]
+        inner = " ".join(rest[1:])
+        db = "本番 DB" if _PROD_RE.search(target) else f"`{target}` の DB"
+        steps: list[_Step] = []
+        for sub in _split_top_level(inner):
+            # The heredoc is stdin for the remote side; only an interpreter reads it.
+            first = (_tokens(sub) or [""])[0].rsplit("/", 1)[-1]
+            body = cmd.body if first in _STDIN_READERS else ""
+            steps += _describe(_Cmd(sub, body), target, db, files)
+        return steps or [_Step(f"{_place(target)}に接続する", host=target)]
+
+    if name in {"scp", "rsync"}:
+        args = [t for t in toks[1:] if not t.startswith("-")]
+        if len(args) >= 2:
+            dst = args[-1]
+            if ":" in dst:
+                h, _, p = dst.partition(":")
+                h = h.split("@")[-1]
+                if args[0] in files:
+                    files[p] = files[args[0]]
+                return [_Step(f"`{args[0]}` を{_place(h)}の `{p}` に送る", "send", path=p, host=h)]
+            src = args[0]
+            if ":" in src:
+                h, _, p = src.partition(":")
+                return [_Step(f"{_place(h.split('@')[-1])}の `{p}` を手元に取ってくる", "other")]
+        return [_Step("ファイルを転送する", "send")]
+
+    sql = (
+        cmd.body
+        if _SELECT_RE.search(cmd.body) or _DB_WRITE_RE.search(cmd.body) or _DDL_RE.search(cmd.body)
+        else ""
+    )
+    if name in {"mysql", "mariadb"}:
+        for i, t in enumerate(toks):
+            if t in {"-e", "--execute"} and i + 1 < len(toks):
+                sql = toks[i + 1]
+            elif t.startswith("--execute="):
+                sql = t.split("=", 1)[1]
+    if sql:
+        db = db_name or ("本番 DB" if _PROD_RE.search(cmd.text + sql) else "DB")
+        steps = _sql_steps(sql, db)
+        if steps:
+            return steps
+
+    if name == "cat" and _redirect_target(cmd.text):
+        path = _redirect_target(cmd.text)
+        files[path] = cmd.body
+        label = "一時ファイル" if path.startswith("/tmp/") else "ファイル"
+        if where:
+            return [_Step(f"{where}に{label} `{path}` を置く", "send", path=path, host=host)]
+        return [_Step(f"{label} `{path}` を作る", "file", path=path, host=host)]
+
+    if name in {"rm", "unlink", "shred"}:
+        paths = [t for t in toks[1:] if not t.startswith("-")]
+        label = "一時ファイル" if all(p.startswith("/tmp/") for p in paths) else "ファイル"
+        return [
+            _Step(
+                f"{of}{label} " + "、".join(f"`{p}`" for p in paths) + " を消す", "file", host=host
+            )
+        ]
+
+    if name in {"systemctl", "service"}:
+        verb = next((t for t in toks[1:] if t in _SERVICE_VERBS), "")
+        unit = next((t for t in toks[1:] if not t.startswith("-") and t not in _SERVICE_VERBS), "")
+        if verb:
+            return [_Step(f"{of}サービス `{unit}` を{_SERVICE_VERBS[verb]}", "service", host=host)]
+
+    if name == "git" and len(toks) > 1 and toks[1] == "push":
+        target = " ".join(t for t in toks[2:] if not t.startswith("-"))
+        return [_Step(f"git の変更を push する ({target or '既定の送り先'})", "publish")]
+    if name == "gh" and toks[1:3] == ["pr", "merge"]:
+        num = next((t for t in toks[3:] if not t.startswith("-")), "")
+        return [_Step(f"PR {num} をマージする", "publish")]
+
+    if name == "curl":
+        url = next((t for t in toks[1:] if t.startswith("http")), "")
+        method = "GET"
+        for i, t in enumerate(toks):
+            if t in {"-X", "--request"} and i + 1 < len(toks):
+                method = toks[i + 1].upper()
+            elif t in {"-d", "--data", "--data-binary", "-F", "--form"} and method == "GET":
+                method = "POST"
+        if method == "GET":
+            return [_Step(f"`{_short(url, 80)}` を読む")]
+        return [_Step(f"`{_short(url, 80)}` に {method} を送る", "send")]
+
+    if name in _LOG_READERS:
+        logs = [t for t in toks[1:] if "/log/" in t or t.endswith(".log")]
+        if logs:
+            kind = " nginx の" if any("nginx" in p for p in logs) else ""
+            return [
+                _Step(
+                    f"{of}{kind}ログ " + "、".join(f"`{p}`" for p in logs) + " を読む",
+                    "log",
+                    host=host,
+                )
+            ]
+
+    if name == "sed" and any(t.startswith("-i") for t in toks[1:]):
+        target = toks[-1]
+        return [_Step(f"{of}ファイル `{target}` を書き換える", "file", path=target, host=host)]
+    if name in {"cp", "mv"}:
+        args = [t for t in toks[1:] if not t.startswith("-")]
+        if len(args) >= 2:
+            verb = "コピーする" if name == "cp" else "移動する"
+            return [
+                _Step(f"{of}`{args[0]}` を `{args[-1]}` に{verb}", "file", path=args[-1], host=host)
+            ]
+    if name in {"chmod", "chown"}:
+        return [_Step(f"{of}`{toks[-1]}` の権限を変える", "file", host=host)]
+    if name == "crontab":
+        return [_Step(f"{of}cron を変える", "service", host=host)]
+
+    redirect = _redirect_target(cmd.text)
+    if name in _NOISE and not redirect:
+        return []
+    if redirect:
+        return [
+            _Step(
+                f"{at}`{name}` の出力を `{redirect}` に書き込む", "file", path=redirect, host=host
+            )
+        ]
+    if name in {"php", "python", "python3", "node", "bash", "sh"} and len(toks) > 1:
+        inner_sql = files.get(toks[1], "")
+        if _QUOTED_SQL_RE.search(inner_sql):
+            sql_steps = _sql_steps(_sql_in_code(inner_sql), db_name or "DB")
+            if sql_steps:
+                return sql_steps
+        return [_Step(f"{at}`{toks[1]}` を実行する", host=host)]
+    return [_Step(f"{at}`{name}` を実行する", host=host)]
+
+
+def _merge_temp_upload(steps: list[_Step]) -> list[_Step]:
+    """'create /tmp/x locally' + 'send /tmp/x to prod' reads as one step."""
+    merged: list[_Step] = []
+    i = 0
+    while i < len(steps):
+        s = steps[i]
+        nxt = steps[i + 1] if i + 1 < len(steps) else None
+        if (
+            s.kind == "file"
+            and not s.host
+            and s.path
+            and nxt is not None
+            and nxt.kind == "send"
+            and f"`{s.path}`" in nxt.text
+        ):
+            label = "一時ファイル" if nxt.path.startswith("/tmp/") else "ファイル"
+            merged.append(
+                _Step(
+                    f"{_place(nxt.host)}に{label} `{nxt.path}` を置く", "send", nxt.path, nxt.host
+                )
+            )
+            i += 2
+            continue
+        merged.append(s)
+        i += 1
+    return merged
 
 
 # ---------------------------------------------------------------------------
-# Summary
+# The card
 # ---------------------------------------------------------------------------
+
+_TITLE_ORDER = (
+    ("db_write", "{prod}DB の変更の許可をください"),
+    ("service", "{prod}サービスを操作する許可をください"),
+    ("publish", "GitHub への反映の許可をください"),
+    ("db_read", "{prod}DB の読み取りの許可をください"),
+    ("log", "{prod}ログを読む許可をください"),
+    ("send", "{prod}サーバーへの送信の許可をください"),
+    ("file", "{prod}ファイルを変える許可をください"),
+)
 
 
 @dataclass
-class ApprovalSummary:
-    """The facts a person decides on, already masked."""
+class ApprovalCard:
+    """Title, why and steps — already masked."""
 
-    headline: str
-    purpose: str
-    reason: str
-    environment: str
-    operations: str
-    changes: str
-    db_writes: str
-    sends: str
-    load: str
-    scope: str
-    refusal: str
-    read_write_note: str = ""
+    title: str
+    why: str
+    steps: list[str] = field(default_factory=list)
     details: str = ""
 
-    def render(self, details_limit: int = 2500) -> str:
-        """The card body: summary first, the exact input last."""
-        details = self.details
-        truncated = len(details) > details_limit
-        if truncated:
-            details = details[:details_limit] + "\n... (ここから先は表示できていません)"
-        scope = (
-            f"⚠ 入力が長く、全文は表示できていません (全 {len(self.details)} 字中"
-            f" {details_limit} 字まで)。許可すると表示外の部分も実行されます。"
-            "全文を確かめたいときは「説明を求める」で分割を頼んでください。"
-            if truncated
-            else self.scope
-        )
-        rows = [
-            f"**目的** (作業 AI の説明・自己申告): {self.purpose}",
-            f"**承認が要る理由**: {self.reason}",
-            f"**対象**: {self.environment}",
-            f"**実際に行う操作** (自動判定): {self.operations}",
-            f"**変更**: {self.changes}",
-            f"**DB の書き込み**: {self.db_writes}",
-            f"**他のサーバー・外部への送信**: {self.sends}",
-            f"**負荷**: {self.load}",
-        ]
-        if self.read_write_note:
-            rows.append(f"**⚠ 読み取りと書き込み**: {self.read_write_note}")
-        rows += [
-            f"**許可する範囲**: {scope}",
-            f"**許可しないと**: {self.refusal}",
-            "",
-            "**実行内容の詳細** (許可するとこの内容が実行されます)",
-            f"```\n{details}\n```",
-        ]
+    def render(self) -> str:
+        rows = [self.why, "", "やること:"]
+        shown = self.steps[:MAX_STEPS]
+        rows += [f"{i}. {s}" for i, s in enumerate(shown, 1)]
+        if len(self.steps) > MAX_STEPS:
+            rows.append(f"…ほか {len(self.steps) - MAX_STEPS} 手順 (「スクリプトを見る」で全部)")
         return "\n".join(rows)
-
-
-def _clip(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:limit] + "…"
 
 
 def _raw_input(tool_input: dict[str, Any]) -> str:
@@ -236,90 +497,59 @@ def _raw_input(tool_input: dict[str, Any]) -> str:
         return str(tool_input)
 
 
-def summarize_permission(
-    tool_name: str, tool_input: dict[str, Any], reason: str
-) -> ApprovalSummary:
-    """Build the summary for one permission request. Pure; no I/O."""
-    description = str(tool_input.get("description") or "").strip()
-    purpose = description or "記載なし"
-    why = reason.strip() if reason and reason.strip() else _UNKNOWN
+def build_card(tool_name: str, tool_input: dict[str, Any]) -> ApprovalCard:
+    """Build the card for one permission request. Pure; no I/O."""
+    why = str(tool_input.get("description") or "").strip() or "(作業 AI が理由を書いていません)"
 
-    # The details always quote the whole input, so fields such as
-    # dangerouslyDisableSandbox or run_in_background are visible too.
-    details = mask_secrets(_raw_input(tool_input))
-    prod = False
     if tool_name == "Bash":
-        command = str(tool_input.get("command") or "")
-        findings, environment, prod = _bash_findings(command)
-    elif tool_name in {"Write", "Edit", "MultiEdit", "NotebookEdit"}:
-        path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
-        findings = [_Finding(f"ファイルの書き込み ({path or 'パス不明'})", writes=True)]
-        environment = "このサーバー上のファイル"
-    else:
-        findings = []
-        environment = _UNKNOWN
-
-    labels = [f.label for f in findings]
-    writes = [f.label for f in findings if f.writes]
-    sends = [f.label for f in findings if f.sends]
-    reads = [f.label for f in findings if f.reads]
-
-    not_found = f"{_UNKNOWN} (自動判定で見つからなかっただけで、無いとは限りません)"
-    operations = "、".join(labels) if labels else f"{tool_name} の実行 (中身は{_UNKNOWN})"
-    changes = "あり — " + "、".join(writes) if writes else not_found
-    sending = "あり — " + "、".join(sends) if sends else not_found
-    db = [w for w in writes if w.startswith("DB ")]
-    db_writes = "あり — " + "、".join(db) if db else not_found
-    load = f"{_UNKNOWN} (DB の集計を含む)" if reads else _UNKNOWN
-
-    read_write_note = ""
-    if reads and writes:
-        read_write_note = (
-            "読み取り (" + "、".join(reads) + ") と書き込み (" + "、".join(writes) + ") が"
-            " 1 つの操作にまとまっています。このカードで許可すると両方を許可します。"
-            "分けたいときは「説明を求める」で分割を頼んでください。"
+        script = str(tool_input.get("command") or "")
+        steps: list[_Step] = []
+        files: dict[str, str] = {}
+        # Mask first, so a multi-line secret cannot be read as commands.
+        for cmd in _split_commands(mask_secrets(script)):
+            steps += _describe(cmd, "", "", files)
+        steps = _merge_temp_upload(steps)
+        extras = [k for k in tool_input if k not in {"command", "description"}]
+        details = script + (
+            "\n\n# 追加の指定: "
+            + json.dumps({k: tool_input[k] for k in extras}, ensure_ascii=False)
+            if extras
+            else ""
         )
-
-    # The headline names the class of the request, not one operation picked
-    # by rule order — picking would understate "rm tmp; DROP TABLE".
-    if writes:
-        core = "変更を伴う操作"
-    elif sends:
-        core = "他のサーバー・外部への送信を伴う操作"
+    elif tool_name == "Write":
+        path = str(tool_input.get("file_path") or "")
+        steps = [_Step(f"ファイル `{path}` に書き込む (新規作成か上書き)", "file")]
+        details = _raw_input(tool_input)
+    elif tool_name in {"Edit", "MultiEdit", "NotebookEdit"}:
+        path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
+        steps = [_Step(f"ファイル `{path}` を書き換える", "file")]
+        details = _raw_input(tool_input)
     else:
-        core = f"操作 (中身は{_UNKNOWN})"
-    headline = f"{'本番を含むとみられる' if prod else ''}{core}を行ってよいですか？"
+        steps = [_Step(f"`{tool_name}` を実行する")]
+        details = _raw_input(tool_input)
 
-    return ApprovalSummary(
-        headline=headline,
-        purpose=_clip(purpose, 300),
-        reason=_clip(why, 300),
-        environment=environment,
-        operations=operations,
-        changes=changes,
-        db_writes=db_writes,
-        sends=sending,
-        load=load,
-        scope=(
-            "下の「実行内容の詳細」の操作を、この 1 回だけ実行します。"
-            "内容が変われば新しいカードになります。"
-        ),
-        refusal=(
-            "実行しません。作業 AI には拒否が返ります。代わりの手は「説明を求める」で聞けます。"
-        ),
-        read_write_note=read_write_note,
-        details=details,
+    if not steps:
+        steps = [_Step(f"`{tool_name}` を実行する")]
+
+    kinds = {s.kind for s in steps}
+    prod = any(_PROD_RE.search(s.host) for s in steps) or any("本番" in s.text for s in steps)
+    title = "コマンドを実行する許可をください"
+    for kind, template in _TITLE_ORDER:
+        if kind in kinds:
+            title = template.format(
+                prod="本番 " if prod and kind.startswith("db") else ("本番の" if prod else "")
+            )
+            break
+
+    return ApprovalCard(
+        title=mask_secrets(title),
+        why=mask_secrets(why)[:400],
+        steps=[mask_secrets(s.text) for s in steps],
+        details=mask_secrets(details),
     )
 
 
-def render_card(summary: ApprovalSummary) -> tuple[str, str]:
-    """Header and body for a card, fitted to :data:`CARD_LIMIT` and masked.
-
-    Masking runs over the finished text, so a secret in a path or in the AI's
-    description is caught in the summary lines as well as in the details.
-    """
-    header = mask_secrets(f"\U0001f510 承認のお願い: {summary.headline}")[:256]
-    without_details = len(summary.render(details_limit=0))
-    limit = max(200, CARD_LIMIT - without_details - 200)
-    body = mask_secrets(summary.render(details_limit=limit))
-    return header, body[:CARD_LIMIT]
+def render_card(card: ApprovalCard) -> tuple[str, str]:
+    """Header and body for the card, fitted to Discord's limits."""
+    header = f"\U0001f510 {card.title}"[:256]
+    return header, card.render()[:CARD_LIMIT]

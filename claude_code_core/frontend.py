@@ -411,6 +411,11 @@ class ChoicePrompt:
     outcome_text: dict[str, str] = field(default_factory=dict)
     #: Status shown when the prompt expires unanswered.
     timeout_text: str | None = None
+    #: Long text the approver can open on demand without answering (the raw
+    #: script behind a permission card). Surfaces that cannot show it on
+    #: demand may append it or omit it.
+    details: str | None = None
+    details_label: str = "Details"
 
     def __post_init__(self) -> None:
         if not self.question:
